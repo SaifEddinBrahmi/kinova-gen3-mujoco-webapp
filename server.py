@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Kinova simulation HTTP server.
+
+JSON API (all request bodies and successful non-frame responses are JSON):
+  GET  /api/state                         -> live simulator state
+  GET  /api/frame (also /api/frame.jpg)   -> image/jpeg (503 until available)
+  POST /api/reset | /api/stop             -> state
+  POST /api/home                          -> smooth motion to configured home
+  POST /api/jog {type:"joint",joint:0..6,delta:radians}
+                 or {type:"cartesian",delta:[dx,dy,dz]} -> state
+  POST /api/targets/joints {joints:[7]}    -> state
+  POST /api/targets/cartesian
+       {position:[x,y,z],quaternion?:[w,x,y,z]} -> state
+  POST /api/gripper {target:0..1}          -> state
+
+  GET  /api/actions                       -> {items:[action]}
+  POST /api/actions {name,type,...}        -> action (201). Missing pose values
+       are captured from state; joint actions use joints:[7], Cartesian actions
+       use position:[3], quaternion?:[4], and gripper actions use gripper:0..1.
+  GET|PUT|PATCH|DELETE /api/actions/{id}   -> action
+  POST /api/actions/{id}/run|execute       -> state
+
+  GET|POST /api/sequences                  -> {items:[sequence]} | sequence
+       Sequence schema: {name,steps:[{type:"action",action_id:id},
+       {type:"delay",seconds:1.0},...]}.
+  GET|PUT|PATCH|DELETE /api/sequences/{id} -> sequence
+  POST /api/sequences/{id}/run|execute     -> {started:id}
+  POST /api/cancel                         -> cancel sequence and hold
+
+  GET|POST /api/zones                      -> {items:[zone]} | zone
+  GET|PUT|PATCH|DELETE /api/zones/{id}      -> zone
+       Zone shapes are box, sphere and vertical cylinder. Box POST accepts
+       {name,shape:"box",center:{x,y,z},size:{x,y,z}}. Sphere uses radius;
+       cylinder uses radius and height. Cylinders are aligned with base Z.
+
+Errors use {"error":"message"}. Unknown API routes return 404. Files beneath
+this directory are served for the standalone frontend, with index.html as root.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import signal
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+try:  # Support both `python server.py` and package-style imports.
+    from .repository import KINDS, Repository, RepositoryError
+    from .simulator import MotionRejected, Simulator
+except ImportError:
+    from repository import KINDS, Repository, RepositoryError
+    from simulator import MotionRejected, Simulator
+
+
+APP_DIR = Path(__file__).resolve().parent
+STATIC_DIR = APP_DIR / "static"
+DEFAULT_DATA = APP_DIR / "var" / "state.json"
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    server_version = "KinovaWeb/1.0"
+
+    @property
+    def app(self) -> "KinovaServer":
+        return self.server  # type: ignore[return-value]
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+        self.end_headers()
+
+    def _dispatch(self, method: str) -> None:
+        path = unquote(urlsplit(self.path).path)
+        try:
+            if not path.startswith("/api/"):
+                if method != "GET":
+                    return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+                return self._static(path)
+            parts = [part for part in path.removeprefix("/api/").split("/") if part]
+            if method == "GET" and parts == ["state"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.state())
+            if method == "GET" and parts in (["frame"], ["frame.jpg"]):
+                frame = self.app.simulator.frame()
+                if frame is None:
+                    return self._error(HTTPStatus.SERVICE_UNAVAILABLE, "frame is not ready")
+                return self._bytes(HTTPStatus.OK, frame, "image/jpeg", "no-store")
+            if method == "POST" and parts in (["reset"], ["stop"]):
+                result = self.app.simulator.reset() if parts[0] == "reset" else self.app.simulator.stop()
+                return self._json(HTTPStatus.OK, result)
+            if method == "POST" and parts == ["home"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.go_home())
+            if method == "POST" and parts == ["cancel"]:
+                self.app.cancel_sequence()
+                return self._json(HTTPStatus.OK, self.app.simulator.stop())
+            if method == "POST" and parts == ["jog", "joint"]:
+                body = self._body()
+                delta = body.get("delta")
+                if delta is None:
+                    delta = float(body.get("delta_deg")) * 3.141592653589793 / 180.0
+                return self._json(
+                    HTTPStatus.OK, self.app.simulator.jog_joint(body.get("joint"), delta)
+                )
+            if method == "POST" and parts == ["jog", "cartesian"]:
+                body = self._body()
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.jog_cartesian_axis(body.get("axis"), body.get("delta")),
+                )
+            if method == "POST" and parts == ["jog"]:
+                body = self._body()
+                if body.get("type") == "joint":
+                    result = self.app.simulator.jog_joint(body.get("joint"), body.get("delta"))
+                elif body.get("type") == "cartesian":
+                    result = self.app.simulator.jog_cartesian(body.get("delta"))
+                else:
+                    raise ValueError("jog type must be joint or cartesian")
+                return self._json(HTTPStatus.OK, result)
+            if method == "POST" and parts == ["gripper"]:
+                body = self._body()
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.set_gripper(body.get("target", body.get("position"))),
+                )
+            if method == "POST" and parts == ["object", "pose"]:
+                body = self._body()
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.set_object_pose(
+                        body.get("position"), body.get("quaternion")
+                    ),
+                )
+            if method == "POST" and parts == ["object", "reset"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.reset_object())
+            if method == "POST" and parts == ["speed"]:
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.set_speed_scale(self._body().get("scale")),
+                )
+            if method == "POST" and parts == ["camera", "zoom"]:
+                body = self._body()
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.zoom_camera(
+                        body.get("delta", 0.0), reset=bool(body.get("reset", False))
+                    ),
+                )
+            if method == "POST" and parts == ["targets", "joints"]:
+                return self._json(
+                    HTTPStatus.OK, self.app.simulator.set_joint_targets(self._body().get("joints"))
+                )
+            if method == "POST" and parts == ["targets", "cartesian"]:
+                body = self._body()
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.set_cartesian_target(
+                        body.get("position"), body.get("quaternion")
+                    ),
+                )
+            if parts and parts[0] in KINDS:
+                return self._resource(method, parts)
+            return self._error(HTTPStatus.NOT_FOUND, "route not found")
+        except KeyError:
+            self._error(HTTPStatus.NOT_FOUND, "resource not found")
+        except (MotionRejected, RepositoryError, TypeError, ValueError) as exc:
+            self._error(HTTPStatus.BAD_REQUEST, str(exc))
+        except json.JSONDecodeError:
+            self._error(HTTPStatus.BAD_REQUEST, "invalid JSON body")
+        except Exception as exc:
+            self.log_error("request failed: %s", exc)
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal server error")
+
+    def _resource(self, method: str, parts: list[str]) -> None:
+        kind = parts[0]
+        repository = self.app.repository
+        if len(parts) == 1:
+            if method == "GET":
+                return self._json(HTTPStatus.OK, {"items": repository.list(kind)})
+            if method == "POST":
+                body = self._body()
+                if kind == "actions":
+                    body = self._complete_snapshot(body)
+                elif kind == "zones":
+                    body = self._normalize_zone(body)
+                return self._json(HTTPStatus.CREATED, repository.create(kind, body))
+            return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+        item_id = parts[1]
+        if len(parts) == 3 and parts[2] in ("run", "execute") and method == "POST":
+            if kind == "actions":
+                result = self.app.simulator.execute_action(repository.get(kind, item_id))
+            elif kind == "sequences":
+                self.app.start_sequence(repository.get(kind, item_id))
+                result = {"started": item_id}
+            else:
+                return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "zones cannot run")
+            return self._json(HTTPStatus.OK, result)
+        if len(parts) != 2:
+            return self._error(HTTPStatus.NOT_FOUND, "route not found")
+        if method == "GET":
+            return self._json(HTTPStatus.OK, repository.get(kind, item_id))
+        if method in ("PUT", "PATCH"):
+            body = self._body()
+            if kind == "zones" and ("center" in body or "size" in body):
+                current = repository.get(kind, item_id)
+                if "center" not in body or "size" not in body:
+                    center = [(current["min"][i] + current["max"][i]) / 2 for i in range(3)]
+                    size = [current["max"][i] - current["min"][i] for i in range(3)]
+                    body.setdefault("center", dict(zip(("x", "y", "z"), center)))
+                    body.setdefault("size", dict(zip(("x", "y", "z"), size)))
+                body = self._normalize_zone(body)
+            if method == "PUT" and "name" not in body:
+                raise RepositoryError("name is required")
+            return self._json(HTTPStatus.OK, repository.update(kind, item_id, body))
+        if method == "DELETE":
+            repository.delete(kind, item_id)
+            return self._json(HTTPStatus.OK, {"deleted": item_id})
+        return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+    def _complete_snapshot(self, body: dict[str, Any]) -> dict[str, Any]:
+        result = dict(body)
+        state = self.app.simulator.state()
+        if result.get("type") == "joint" and "joints" not in result:
+            result["joints"] = state["joints"]
+        elif result.get("type") == "cartesian" and "position" not in result:
+            result.update(state["tcp"])
+        if result.get("gripper") == "current":
+            result["gripper"] = state["gripper"]
+        if result.pop("capture_gripper", False):
+            result["gripper"] = state["gripper"]
+        return result
+
+    @staticmethod
+    def _normalize_zone(body: dict[str, Any]) -> dict[str, Any]:
+        result = dict(body)
+        shape = result.get("shape", "box")
+        center = result.pop("center", None)
+        size = result.pop("size", None)
+        if shape != "box":
+            if not isinstance(center, dict):
+                raise ValueError("zone center must be an object")
+            result["center"] = center
+            return result
+        if center is None and size is None:
+            return result
+        if not isinstance(center, dict) or not isinstance(size, dict):
+            raise ValueError("zone center and size must be objects")
+        c = [float(center[key]) for key in ("x", "y", "z")]
+        s = [float(size[key]) for key in ("x", "y", "z")]
+        if any(value <= 0 for value in s):
+            raise ValueError("zone size values must be positive")
+        result["min"] = [c[i] - s[i] / 2 for i in range(3)]
+        result["max"] = [c[i] + s[i] / 2 for i in range(3)]
+        return result
+
+    def _body(self) -> dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length <= 0 or length > 1_000_000:
+            raise ValueError("a JSON body is required")
+        value = json.loads(self.rfile.read(length))
+        if not isinstance(value, dict):
+            raise ValueError("JSON body must be an object")
+        return value
+
+    def _static(self, path: str) -> None:
+        relative = "index.html" if path == "/" else path.removeprefix("/static/").lstrip("/")
+        candidate = (STATIC_DIR / relative).resolve()
+        if STATIC_DIR not in candidate.parents or not candidate.is_file():
+            return self._error(HTTPStatus.NOT_FOUND, "not found")
+        content_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+        self._bytes(HTTPStatus.OK, candidate.read_bytes(), content_type, "no-cache")
+
+    def _json(self, status: HTTPStatus, value: Any) -> None:
+        self._bytes(status, json.dumps(value, allow_nan=False).encode(), "application/json", "no-store")
+
+    def _error(self, status: HTTPStatus, message: str) -> None:
+        self._json(status, {"error": message, "detail": message})
+
+    def _bytes(self, status: HTTPStatus, body: bytes, content_type: str, cache: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class KinovaServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address: tuple[str, int], repository: Repository, simulator: Simulator):
+        self.repository = repository
+        self.simulator = simulator
+        self._sequence_cancel = threading.Event()
+        self._sequence_thread: threading.Thread | None = None
+        super().__init__(address, ApiHandler)
+
+    def start_sequence(self, sequence: dict[str, Any]) -> None:
+        if self._sequence_thread and self._sequence_thread.is_alive():
+            raise MotionRejected("another sequence is already running")
+        self._sequence_cancel.clear()
+
+        def run() -> None:
+            try:
+                steps = sequence.get("steps") or [
+                    {"type": "action", "action_id": action_id}
+                    for action_id in sequence.get("action_ids", [])
+                ]
+                for step in steps:
+                    if self._sequence_cancel.is_set():
+                        return
+                    if step["type"] == "delay":
+                        if self._sequence_cancel.wait(float(step["seconds"])):
+                            return
+                        continue
+                    action = self.repository.get("actions", step["action_id"])
+                    if action.get("type") == "cartesian" and action.get("smooth"):
+                        completed = self.simulator.follow_cartesian_curve(
+                            action["position"],
+                            action.get("quaternion", self.simulator.state()["tcp"]["quaternion"]),
+                            duration=float(action.get("duration", 2.0)),
+                            bezier_controls=action.get("bezier_controls"),
+                            cancel_event=self._sequence_cancel,
+                        )
+                        if not completed:
+                            return
+                    else:
+                        self.simulator.execute_action(action)
+                    deadline = time.monotonic() + float(action.get("duration", 2.0)) + 6.0
+                    while time.monotonic() < deadline:
+                        if self._sequence_cancel.is_set():
+                            return
+                        state = self.simulator.state()
+                        joint_errors = [
+                            abs(a - b)
+                            for a, b in zip(state["joints"], state["joint_targets"])
+                        ]
+                        gripper_error = abs(
+                            float(state["gripper"]) - float(state["gripper_target"])
+                        )
+                        if max(joint_errors, default=0.0) < 0.025 and gripper_error < 0.01:
+                            break
+                        time.sleep(0.02)
+                    else:
+                        self.simulator.stop()
+                        return
+            except (KeyError, MotionRejected, ValueError):
+                self.simulator.stop()
+
+        self._sequence_thread = threading.Thread(
+            target=run, name="kinova-sequence", daemon=True
+        )
+        self._sequence_thread.start()
+
+    def cancel_sequence(self) -> None:
+        self._sequence_cancel.set()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Kinova Gen3 simulation web app")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    args = parser.parse_args()
+    repository = Repository(args.data)
+    simulator = Simulator(repository)
+    server = KinovaServer((args.host, args.port), repository, simulator)
+    stopping = threading.Event()
+
+    def stop_server(*_: object) -> None:
+        if not stopping.is_set():
+            stopping.set()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, stop_server)
+    signal.signal(signal.SIGTERM, stop_server)
+    print(f"Kinova web app: http://{args.host}:{args.port}")
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        simulator.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

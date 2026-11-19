@@ -1,0 +1,385 @@
+"""Thread-safe persistent storage and protection-zone geometry."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import threading
+import uuid
+from copy import deepcopy
+from pathlib import Path
+from typing import Any, Iterable
+
+
+KINDS = ("actions", "sequences", "zones")
+
+
+class RepositoryError(ValueError):
+    """Raised when stored API data is invalid or missing."""
+
+
+def point_in_zone(point: Iterable[float], zone: dict[str, Any]) -> bool:
+    """Return whether a point is inside an enabled protection zone."""
+    if not zone.get("enabled", True):
+        return False
+    p = [float(value) for value in point]
+    shape = zone.get("shape", "box")
+    if shape == "sphere":
+        center = _zone_center(zone)
+        return sum((p[i] - center[i]) ** 2 for i in range(3)) <= float(zone["radius"]) ** 2
+    if shape == "cylinder":
+        center = _zone_center(zone)
+        radial = (p[0] - center[0]) ** 2 + (p[1] - center[1]) ** 2
+        return radial <= float(zone["radius"]) ** 2 and abs(p[2] - center[2]) <= float(zone["height"]) / 2
+    lo, hi = zone["min"], zone["max"]
+    return all(float(lo[i]) <= float(p[i]) <= float(hi[i]) for i in range(3))
+
+
+def segment_intersects_zone(
+    start: Iterable[float], end: Iterable[float], zone: dict[str, Any]
+) -> bool:
+    """Test a closed line segment against an enabled protection zone."""
+    if not zone.get("enabled", True):
+        return False
+    a, b = [float(value) for value in start], [float(value) for value in end]
+    shape = zone.get("shape", "box")
+    if shape == "sphere":
+        center = _zone_center(zone)
+        delta = [b[i] - a[i] for i in range(3)]
+        denominator = sum(value * value for value in delta)
+        t = 0.0 if denominator < 1e-15 else max(
+            0.0, min(1.0, sum((center[i] - a[i]) * delta[i] for i in range(3)) / denominator)
+        )
+        return sum((a[i] + t * delta[i] - center[i]) ** 2 for i in range(3)) <= float(zone["radius"]) ** 2
+    if shape == "cylinder":
+        return _segment_intersects_cylinder(a, b, zone)
+    t_min, t_max = 0.0, 1.0
+    for i in range(3):
+        lo, hi = float(zone["min"][i]), float(zone["max"][i])
+        delta = float(b[i]) - float(a[i])
+        if abs(delta) < 1e-12:
+            if float(a[i]) < lo or float(a[i]) > hi:
+                return False
+            continue
+        enter, leave = (lo - float(a[i])) / delta, (hi - float(a[i])) / delta
+        if enter > leave:
+            enter, leave = leave, enter
+        t_min, t_max = max(t_min, enter), min(t_max, leave)
+        if t_min > t_max:
+            return False
+    return True
+
+
+def _zone_center(zone: dict[str, Any]) -> list[float]:
+    center = zone["center"]
+    if isinstance(center, dict):
+        return [float(center[axis]) for axis in ("x", "y", "z")]
+    return [float(value) for value in center]
+
+
+def _segment_intersects_cylinder(a: list[float], b: list[float], zone: dict[str, Any]) -> bool:
+    center = _zone_center(zone)
+    radius = float(zone["radius"])
+    half_height = float(zone["height"]) / 2
+    delta = [b[i] - a[i] for i in range(3)]
+
+    if abs(delta[2]) < 1e-15:
+        if abs(a[2] - center[2]) > half_height:
+            return False
+        z_interval = (0.0, 1.0)
+    else:
+        z0 = (center[2] - half_height - a[2]) / delta[2]
+        z1 = (center[2] + half_height - a[2]) / delta[2]
+        z_interval = (max(0.0, min(z0, z1)), min(1.0, max(z0, z1)))
+        if z_interval[0] > z_interval[1]:
+            return False
+
+    x0, y0 = a[0] - center[0], a[1] - center[1]
+    dx, dy = delta[0], delta[1]
+    qa = dx * dx + dy * dy
+    qc = x0 * x0 + y0 * y0 - radius * radius
+    if qa < 1e-15:
+        radial_interval = (0.0, 1.0) if qc <= 0 else None
+    else:
+        qb = 2 * (x0 * dx + y0 * dy)
+        discriminant = qb * qb - 4 * qa * qc
+        if discriminant < 0:
+            radial_interval = (0.0, 1.0) if qc <= 0 else None
+        else:
+            root = math.sqrt(discriminant)
+            radial_interval = (
+                max(0.0, (-qb - root) / (2 * qa)),
+                min(1.0, (-qb + root) / (2 * qa)),
+            )
+            if radial_interval[0] > radial_interval[1]:
+                radial_interval = None
+    return radial_interval is not None and max(z_interval[0], radial_interval[0]) <= min(z_interval[1], radial_interval[1])
+
+
+class Repository:
+    """Small JSON document store; every mutation is persisted atomically."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._data: dict[str, list[dict[str, Any]]] = {kind: [] for kind in KINDS}
+        self._load()
+
+    def _load(self) -> None:
+        with self._lock:
+            if not self.path.exists():
+                return
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise RepositoryError(f"cannot read repository: {exc}") from exc
+            if not isinstance(raw, dict) or any(not isinstance(raw.get(k, []), list) for k in KINDS):
+                raise RepositoryError("repository must contain action, sequence and zone lists")
+            self._data = {kind: deepcopy(raw.get(kind, [])) for kind in KINDS}
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(self._data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            os.replace(temporary, self.path)
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+    @staticmethod
+    def _validate(kind: str, item: dict[str, Any]) -> dict[str, Any]:
+        if kind not in KINDS or not isinstance(item, dict):
+            raise RepositoryError("invalid resource")
+        value = deepcopy(item)
+        if not isinstance(value.get("name"), str) or not value["name"].strip():
+            raise RepositoryError("name is required")
+        value["name"] = value["name"].strip()
+        if kind == "actions":
+            action_type = value.get("type")
+            if action_type not in ("joint", "cartesian", "gripper"):
+                raise RepositoryError("action type must be joint, cartesian or gripper")
+            if action_type != "gripper":
+                key, length = ("joints", 7) if action_type == "joint" else ("position", 3)
+                if not _number_list(value.get(key), length):
+                    raise RepositoryError(f"{key} must contain {length} finite numbers")
+                value[key] = [float(v) for v in value[key]]
+            if action_type == "cartesian" and "quaternion" in value:
+                if not _number_list(value["quaternion"], 4):
+                    raise RepositoryError("quaternion must contain four finite numbers")
+                value["quaternion"] = [float(v) for v in value["quaternion"]]
+            if action_type == "cartesian" and "bezier_controls" in value:
+                controls = value["bezier_controls"]
+                if (
+                    not isinstance(controls, list)
+                    or len(controls) != 2
+                    or any(not _number_list(point, 3) for point in controls)
+                ):
+                    raise RepositoryError(
+                        "bezier_controls must contain two Cartesian control points"
+                    )
+                value["bezier_controls"] = [
+                    [float(component) for component in point] for point in controls
+                ]
+                value["smooth"] = True
+            if "duration" in value:
+                try:
+                    value["duration"] = float(value["duration"])
+                except (TypeError, ValueError) as exc:
+                    raise RepositoryError("duration must be positive") from exc
+                if not 0.05 <= value["duration"] <= 120.0:
+                    raise RepositoryError("duration must be between 0.05 and 120 seconds")
+            if "gripper" in value:
+                try:
+                    value["gripper"] = float(value["gripper"])
+                except (TypeError, ValueError) as exc:
+                    raise RepositoryError("gripper must be between 0 and 1") from exc
+                if not 0.0 <= value["gripper"] <= 1.0:
+                    raise RepositoryError("gripper must be between 0 and 1")
+            elif action_type == "gripper":
+                raise RepositoryError("gripper action requires a target between 0 and 1")
+            if "timeout" in value:
+                try:
+                    value["timeout"] = float(value["timeout"])
+                except (TypeError, ValueError) as exc:
+                    raise RepositoryError("timeout must be positive") from exc
+                if not 0.0 < value["timeout"] < float("inf"):
+                    raise RepositoryError("timeout must be positive")
+        elif kind == "sequences":
+            steps = value.get("steps")
+            if steps is None:
+                ids = value.get("action_ids")
+                if not isinstance(ids, list) or any(not isinstance(v, str) for v in ids):
+                    raise RepositoryError("action_ids must be a list of strings")
+                steps = [{"type": "action", "action_id": action_id} for action_id in ids]
+            if not isinstance(steps, list) or not steps:
+                raise RepositoryError("sequence must contain at least one step")
+            normalized_steps = []
+            for step in steps:
+                if not isinstance(step, dict):
+                    raise RepositoryError("each sequence step must be an object")
+                if step.get("type") == "action" and isinstance(step.get("action_id"), str):
+                    normalized_steps.append({"type": "action", "action_id": step["action_id"]})
+                elif step.get("type") == "delay":
+                    try:
+                        seconds = float(step.get("seconds"))
+                    except (TypeError, ValueError) as exc:
+                        raise RepositoryError("delay must be a positive number of seconds") from exc
+                    if not 0.0 < seconds <= 300.0:
+                        raise RepositoryError("delay must be between 0 and 300 seconds")
+                    normalized_steps.append({"type": "delay", "seconds": seconds})
+                else:
+                    raise RepositoryError("sequence step must be an action or delay")
+            value["steps"] = normalized_steps
+            value["action_ids"] = [
+                step["action_id"] for step in normalized_steps if step["type"] == "action"
+            ]
+        else:
+            shape = value.get("shape", "box")
+            if shape not in ("box", "sphere", "cylinder"):
+                raise RepositoryError("zone shape must be box, sphere or cylinder")
+            value["shape"] = shape
+            if shape == "box":
+                if ("min" not in value or "max" not in value) and isinstance(value.get("center"), dict) and isinstance(value.get("size"), dict):
+                    center = [value["center"].get(axis) for axis in ("x", "y", "z")]
+                    size = [value["size"].get(axis) for axis in ("x", "y", "z")]
+                    if _number_list(center, 3) and _number_list(size, 3):
+                        value["min"] = [float(center[i]) - float(size[i]) / 2 for i in range(3)]
+                        value["max"] = [float(center[i]) + float(size[i]) / 2 for i in range(3)]
+                if not _number_list(value.get("min"), 3) or not _number_list(value.get("max"), 3):
+                    raise RepositoryError("zone min and max must contain three finite numbers")
+                value["min"] = [float(v) for v in value["min"]]
+                value["max"] = [float(v) for v in value["max"]]
+                if any(value["min"][i] >= value["max"][i] for i in range(3)):
+                    raise RepositoryError("each zone min must be less than max")
+                value["center"] = {
+                    axis: (value["min"][i] + value["max"][i]) / 2
+                    for i, axis in enumerate(("x", "y", "z"))
+                }
+                value["size"] = {
+                    axis: value["max"][i] - value["min"][i]
+                    for i, axis in enumerate(("x", "y", "z"))
+                }
+            else:
+                center_value = value.get("center")
+                center = (
+                    [center_value.get(axis) for axis in ("x", "y", "z")]
+                    if isinstance(center_value, dict) else center_value
+                )
+                if not _number_list(center, 3):
+                    raise RepositoryError("zone center must contain three finite numbers")
+                value["center"] = {
+                    axis: float(center[i]) for i, axis in enumerate(("x", "y", "z"))
+                }
+                try:
+                    value["radius"] = float(value.get("radius"))
+                    if shape == "cylinder":
+                        value["height"] = float(value.get("height"))
+                except (TypeError, ValueError) as exc:
+                    raise RepositoryError("zone dimensions must be positive numbers") from exc
+                if value["radius"] <= 0 or (shape == "cylinder" and value["height"] <= 0):
+                    raise RepositoryError("zone dimensions must be positive numbers")
+            value["enabled"] = bool(value.get("enabled", True))
+        return value
+
+    def list(self, kind: str) -> list[dict[str, Any]]:
+        self._require_kind(kind)
+        with self._lock:
+            return deepcopy(self._data[kind])
+
+    def get(self, kind: str, item_id: str) -> dict[str, Any]:
+        self._require_kind(kind)
+        with self._lock:
+            for item in self._data[kind]:
+                if item.get("id") == item_id:
+                    return deepcopy(item)
+        raise KeyError(item_id)
+
+    def create(self, kind: str, item: dict[str, Any]) -> dict[str, Any]:
+        self._require_kind(kind)
+        value = self._validate(kind, item)
+        value["id"] = str(item.get("id") or uuid.uuid4())
+        with self._lock:
+            if any(v.get("id") == value["id"] for v in self._data[kind]):
+                raise RepositoryError("id already exists")
+            self._validate_references(kind, value)
+            self._data[kind].append(value)
+            self._save()
+            return deepcopy(value)
+
+    def update(self, kind: str, item_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        self._require_kind(kind)
+        with self._lock:
+            for index, current in enumerate(self._data[kind]):
+                if current.get("id") == item_id:
+                    merged = {**current, **deepcopy(changes), "id": item_id}
+                    if kind == "sequences" and "action_ids" in changes and "steps" not in changes:
+                        merged.pop("steps", None)
+                    value = self._validate(kind, merged)
+                    value["id"] = item_id
+                    self._validate_references(kind, value)
+                    self._data[kind][index] = value
+                    self._save()
+                    return deepcopy(value)
+        raise KeyError(item_id)
+
+    def delete(self, kind: str, item_id: str) -> dict[str, Any]:
+        self._require_kind(kind)
+        with self._lock:
+            for index, item in enumerate(self._data[kind]):
+                if item.get("id") == item_id:
+                    removed = self._data[kind].pop(index)
+                    if kind == "actions":
+                        for sequence in self._data["sequences"]:
+                            sequence["action_ids"] = [
+                                value for value in sequence["action_ids"] if value != item_id
+                            ]
+                            sequence["steps"] = [
+                                step for step in sequence.get("steps", [])
+                                if step.get("type") != "action" or step.get("action_id") != item_id
+                            ]
+                    self._save()
+                    return deepcopy(removed)
+        raise KeyError(item_id)
+
+    def enabled_zones(self) -> list[dict[str, Any]]:
+        return [zone for zone in self.list("zones") if zone.get("enabled", True)]
+
+    def first_path_violation(
+        self, points: Iterable[Iterable[float]]
+    ) -> dict[str, Any] | None:
+        path = [list(point) for point in points]
+        if not path:
+            return None
+        for zone in self.enabled_zones():
+            if point_in_zone(path[0], zone) or any(
+                segment_intersects_zone(a, b, zone) for a, b in zip(path, path[1:])
+            ):
+                return zone
+        return None
+
+    def _validate_references(self, kind: str, item: dict[str, Any]) -> None:
+        if kind == "sequences":
+            known = {action["id"] for action in self._data["actions"]}
+            missing = [value for value in item["action_ids"] if value not in known]
+            if missing:
+                raise RepositoryError(f"unknown action ids: {', '.join(missing)}")
+
+    @staticmethod
+    def _require_kind(kind: str) -> None:
+        if kind not in KINDS:
+            raise RepositoryError(f"unknown resource: {kind}")
+
+
+def _number_list(value: Any, length: int) -> bool:
+    if not isinstance(value, (list, tuple)) or len(value) != length:
+        return False
+    try:
+        return all(abs(float(v)) < float("inf") for v in value)
+    except (TypeError, ValueError):
+        return False

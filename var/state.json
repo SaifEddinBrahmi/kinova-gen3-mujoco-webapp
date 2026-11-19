@@ -1,0 +1,263 @@
+{
+  "actions": [
+    {
+      "duration": 2,
+      "gripper": 0.0,
+      "id": "5a60ddab-87b1-41ea-9efc-80b598b2d52b",
+      "joints": [
+        0.0,
+        0.0,
+        6.283185307179586,
+        0.0,
+        0.021799162357409176,
+        0.9614320717535964,
+        1.5570954921667415
+      ],
+      "name": "t1",
+      "type": "joint"
+    },
+    {
+      "duration": 2,
+      "gripper": 0.0,
+      "id": "54878b09-40e0-4da6-a46c-8b4ef4c60337",
+      "joints": [
+        0.014276793281313612,
+        0.2595304597715568,
+        3.145380018066621,
+        -2.2727677519470157,
+        0.021799162357409176,
+        1.3962634015954636,
+        1.5570954921667415
+      ],
+      "name": "t2",
+      "type": "joint"
+    },
+    {
+      "duration": 2,
+      "gripper": 0.0,
+      "id": "17e3261f-ce39-4d82-8c85-10874382c24a",
+      "name": "a1",
+      "pitch": 0.05811236744704127,
+      "position": [
+        0.4397857572972695,
+        -0.002734762160653863,
+        0.5041760689307193
+      ],
+      "quaternion": [
+        0.5945271224429739,
+        0.3790563713467263,
+        0.38183232432099057,
+        0.5975431734400124
+      ],
+      "roll": 65.09967847110482,
+      "type": "cartesian",
+      "x": 0.4397857572972695,
+      "y": -0.002734762160653863,
+      "yaw": 90.32701967035842,
+      "z": 0.5041760689307193
+    },
+    {
+      "duration": 2,
+      "gripper": 0.0,
+      "id": "demo-pick-open",
+      "name": "Demo - Open gripper",
+      "type": "gripper"
+    },
+    {
+      "bezier_controls": [
+        [
+          0.455,
+          0.0,
+          0.32
+        ],
+        [
+          0.43,
+          0.0,
+          0.16
+        ]
+      ],
+      "duration": 4,
+      "id": "demo-pick-pregrasp",
+      "name": "Demo - Pre-grasp",
+      "position": [
+        0.43,
+        0.0,
+        0.07175
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 2.2,
+      "id": "demo-pick-descend",
+      "name": "Demo - Approach robot-side face",
+      "position": [
+        0.532,
+        0.0,
+        0.07175
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 2,
+      "gripper": 0.35,
+      "id": "demo-pick-close",
+      "name": "Demo - Grasp object",
+      "type": "gripper"
+    },
+    {
+      "bezier_controls": [
+        [
+          0.532,
+          0.0,
+          0.25
+        ],
+        [
+          0.532,
+          -0.15,
+          0.25
+        ]
+      ],
+      "duration": 5,
+      "id": "demo-pick-lift",
+      "name": "Demo - Smooth carry right",
+      "position": [
+        0.532,
+        -0.15,
+        0.07175
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 2,
+      "gripper": 0.0,
+      "id": "demo-place-release",
+      "name": "Demo - Release object",
+      "type": "gripper"
+    },
+    {
+      "bezier_controls": [
+        [
+          0.43,
+          -0.15,
+          0.20
+        ],
+        [
+          0.43,
+          0.0,
+          0.36
+        ]
+      ],
+      "duration": 5,
+      "id": "demo-place-retreat",
+      "name": "Demo - Smooth return path",
+      "position": [
+        0.45535497607218467,
+        -0.003683975439896877,
+        0.43363770981321414
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 8,
+      "id": "demo-return-home",
+      "joints": [
+        0.014276793281313612,
+        0.2595304597715568,
+        3.145380018066621,
+        -2.2727677519470157,
+        0.021799162357409176,
+        0.9614320717535964,
+        1.5570954921667415
+      ],
+      "name": "Demo - Return home",
+      "type": "joint"
+    }
+  ],
+  "sequences": [
+    {
+      "action_ids": [
+        "demo-pick-open",
+        "demo-pick-pregrasp",
+        "demo-pick-descend",
+        "demo-pick-close",
+        "demo-pick-lift",
+        "demo-place-release",
+        "demo-place-retreat",
+        "demo-return-home"
+      ],
+      "id": "demo-pick-place-right",
+      "name": "Demo - Side pick and place 15 cm right",
+      "steps": [
+        {
+          "action_id": "demo-pick-open",
+          "type": "action"
+        },
+        {
+          "action_id": "demo-pick-pregrasp",
+          "type": "action"
+        },
+        {
+          "action_id": "demo-pick-descend",
+          "type": "action"
+        },
+        {
+          "action_id": "demo-pick-close",
+          "type": "action"
+        },
+        {
+          "seconds": 0.35,
+          "type": "delay"
+        },
+        {
+          "action_id": "demo-pick-lift",
+          "type": "action"
+        },
+        {
+          "action_id": "demo-place-release",
+          "type": "action"
+        },
+        {
+          "seconds": 0.35,
+          "type": "delay"
+        },
+        {
+          "action_id": "demo-place-retreat",
+          "type": "action"
+        },
+        {
+          "action_id": "demo-return-home",
+          "type": "action"
+        }
+      ]
+    }
+  ],
+  "zones": []
+}
