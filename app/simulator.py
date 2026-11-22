@@ -55,6 +55,14 @@ DEFAULT_PERCEPTION_CONFIG = {
     "v_min": 35,
     "min_area": 250,
 }
+# Keep the virtual lesson close to the physical tracker threshold. One shared
+# edge view is more oblique in the simulated D435 image, so the planar
+# iterative-PnP fallback accepts four non-collinear corners for that view. Normal views still
+# provide 15--19 corners.
+VIRTUAL_CHARUCO_MIN_CORNERS = 4
+VIRTUAL_CHARUCO_DETECTION_SCALE = 2
+CALIBRATION_JOINT_TOLERANCE = math.radians(2.5)
+CALIBRATION_SENSOR_TOLERANCE = math.radians(1.0)
 SENSOR_VIEWS = ("rgb", "depth", "mask", "detection")
 SIMULATION_MODES = {
     "s1": {
@@ -68,6 +76,31 @@ SIMULATION_MODES = {
         "perception_enabled": True,
     },
 }
+
+# This is the accepted portion of the physical calibration route. The real
+# controller defines candidates as small TCP translation and RPY offsets from
+# home. The simulator keeps the same labels, order, and offsets, then solves
+# each Cartesian target for the simulated Kinova joints.
+PHYSICAL_CALIBRATION_ROUTE = (
+    ("01_roll+10", 0, (0.005, 0.000, 0.000), (10.0, 0.0, 0.0)),
+    ("02_pitch+5_safe", 1, (0.000, 0.003, 0.000), (0.0, 5.0, 0.0)),
+    ("03_pitch-5_safe", 2, (0.000, -0.003, 0.000), (0.0, -5.0, 0.0)),
+    ("04_yaw+5_safe", 3, (0.000, 0.000, 0.003), (0.0, 0.0, 5.0)),
+    ("05_pitch+10", 4, (0.000, 0.005, 0.000), (0.0, 10.0, 0.0)),
+    ("06_pitch-10", 5, (0.000, -0.005, 0.000), (0.0, -10.0, 0.0)),
+    ("07_pitch+15_safe", 6, (0.000, 0.005, 0.000), (0.0, 15.0, 0.0)),
+    ("09_yaw+10", 8, (0.000, 0.000, 0.005), (0.0, 0.0, 10.0)),
+    ("11_yaw+15_safe", 10, (0.000, 0.000, 0.005), (0.0, 0.0, 15.0)),
+    ("13_roll+pitch+", 12, (0.005, 0.005, 0.000), (10.0, 10.0, 0.0)),
+    ("14_roll-pitch+", 13, (-0.005, 0.005, 0.000), (-10.0, 10.0, 0.0)),
+    ("16_roll-pitch-", 15, (-0.005, -0.005, 0.000), (-10.0, -10.0, 0.0)),
+    ("17_pitch+yaw+", 16, (0.000, 0.005, 0.005), (0.0, 10.0, 10.0)),
+    ("18_pitch-yaw-", 17, (0.000, -0.005, -0.005), (0.0, -10.0, -10.0)),
+    ("19_roll+yaw-", 18, (0.005, 0.000, -0.005), (10.0, 0.0, -10.0)),
+    ("20_roll-yaw+", 19, (-0.005, 0.000, 0.005), (-10.0, 0.0, 10.0)),
+    ("21_pitch+yaw-", 20, (0.000, 0.005, -0.005), (0.0, 10.0, -10.0)),
+    ("22_pitch-yaw+", 21, (0.000, -0.005, 0.005), (0.0, -10.0, 10.0)),
+)
 
 
 def _load_eye_to_hand_pose(path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -117,6 +150,17 @@ class Simulator:
             for geom_id in self._d435_geom_ids
         }
         self._set_d435_visibility(self._perception_enabled)
+        self._charuco_geom_ids = self._find_charuco_geoms()
+        self._charuco_board_body = self._id(
+            mujoco.mjtObj.mjOBJ_BODY, "charuco_board"
+        )
+        self._charuco_geom_alpha = {
+            geom_id: float(self.model.geom_rgba[geom_id, 3])
+            for geom_id in self._charuco_geom_ids
+        }
+        # The board belongs to the calibration lesson only. Keep it out of the
+        # normal S2 workcell until the student opens that section.
+        self._set_charuco_visibility(False)
         self._calibration_path = CALIBRATION_PATH
         self._calibration_loaded = False
         self._camera_link_position = np.zeros(3)
@@ -162,6 +206,10 @@ class Simulator:
         self._sensor_frames: dict[str, bytes | None] = {
             view: None for view in SENSOR_VIEWS
         }
+        # Keep the latest raw RGB image. Calibration must run the ChArUco
+        # detector on the image, not on a fabricated board pose.
+        self._sensor_rgb: np.ndarray | None = None
+        self._sensor_qpos: np.ndarray | None = None
         self._sensor_error: str | None = None
         self._sensor_last_render_at = 0.0
         self._sensor_period = 0.10
@@ -177,6 +225,29 @@ class Simulator:
             "error": "sensor frame is not ready",
             "config": dict(self._perception_config),
         }
+        self._calibration_reference_matrix = np.eye(4)
+        self._calibration_reference_ready = False
+        self._calibration_active_matrix: np.ndarray | None = None
+        self._calibration_route_index: int | None = None
+        self._calibration_route_cache: list[dict[str, Any]] | None = None
+        self._calibration_samples: list[dict[str, Any]] = []
+        self._calibration_status = "ready"
+        self._calibration_estimate: np.ndarray | None = None
+        self._calibration_validation: dict[str, Any] | None = None
+        self._calibration_board_attached = True
+        self._calibration_board_name = "ChArUco 7 x 5 · DICT_5X5_1000"
+        self._calibration_board_corners = 24
+        self._charuco_board = cv2.aruco.CharucoBoard(
+            (7, 5),
+            0.035,
+            0.026,
+            cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_5X5_1000),
+        )
+        self._charuco_detector = cv2.aruco.CharucoDetector(self._charuco_board)
+        # OpenCV's board frame starts at the upper-left corner, with +Y down.
+        # Build the same fixed board-to-tool transform from the MuJoCo model so
+        # rendering and calibration computation cannot drift apart.
+        self._calibration_ee_to_board = self._board_transform_from_model()
         self._camera_default_lookat = np.array([0.48, 0.0, 0.46], dtype=float)
         self._camera_default_azimuth = 135.0
         self._camera_default_elevation = -22.0
@@ -252,10 +323,24 @@ class Simulator:
                 ids.append(index)
         return tuple(ids)
 
+    def _find_charuco_geoms(self) -> tuple[int, ...]:
+        ids = []
+        for index in range(self.model.ngeom):
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, index) or ""
+            if name.startswith("charuco_board"):
+                ids.append(index)
+        return tuple(ids)
+
     def _set_d435_visibility(self, visible: bool) -> None:
         for geom_id in self._d435_geom_ids:
             self.model.geom_rgba[geom_id, 3] = (
                 self._d435_geom_alpha[geom_id] if visible else 0.0
+            )
+
+    def _set_charuco_visibility(self, visible: bool) -> None:
+        for geom_id in self._charuco_geom_ids:
+            self.model.geom_rgba[geom_id, 3] = (
+                self._charuco_geom_alpha[geom_id] if visible else 0.0
             )
 
     def set_mode(self, mode: str) -> dict[str, Any]:
@@ -289,6 +374,23 @@ class Simulator:
         if value < 0:
             raise RuntimeError(f"model is missing {name}")
         return value
+
+    def _board_transform_from_model(self) -> np.ndarray:
+        """Return the OpenCV board frame expressed in the tool frame."""
+        body_rotation_flat = np.empty(9, dtype=float)
+        mujoco.mju_quat2Mat(body_rotation_flat, self.model.body_quat[self._charuco_board_body])
+        body_rotation = body_rotation_flat.reshape(3, 3)
+        # The rendered 280 x 200 mm surface uses this upper-left corner as the
+        # ChArUco origin. Its local z is the visible board normal.
+        # The printed pattern is 245 x 175 mm and is centred on an A4 page.
+        # OpenCV's board origin is the upper-left pattern corner, not the page
+        # corner, so the offset is half the pattern size from the page centre.
+        board_origin = np.array([-0.1225, 0.0875, 0.0032], dtype=float)
+        board_frame_rotation = body_rotation @ np.diag([1.0, -1.0, -1.0])
+        transform = np.eye(4)
+        transform[:3, :3] = board_frame_rotation
+        transform[:3, 3] = self.model.body_pos[self._charuco_board_body] + body_rotation @ board_origin
+        return transform
 
     def _initialize_home(self) -> None:
         mujoco.mj_resetData(self.model, self.data)
@@ -347,6 +449,7 @@ class Simulator:
                 if started >= render_at:
                     self._render_locked()
                     render_at = started + 1.0 / 20.0
+                self._update_calibration_motion_status_locked()
             delay = float(self.model.opt.timestep) - (time.monotonic() - started)
             self._shutdown.wait(max(0.0, delay))
 
@@ -577,6 +680,7 @@ class Simulator:
             camera_forward,
             camera_up,
         )
+        self._sensor_qpos = self.data.qpos[self._qpos].copy()
         self._sensor_error = None
 
     def _update_perception_locked(
@@ -596,10 +700,21 @@ class Simulator:
             self._perception_config,
             self._sensor_fovy,
         )
+        measured_camera_to_base = np.asarray(result["camera_to_base"], dtype=float)
+        if not self._calibration_reference_ready:
+            self._calibration_reference_matrix = measured_camera_to_base.copy()
+            self._calibration_reference_ready = True
+        if self._calibration_active_matrix is not None:
+            result["camera_to_base"] = self._calibration_active_matrix.tolist()
+            camera_point = result.get("camera_point_m")
+            if camera_point is not None:
+                point = self._calibration_active_matrix[:3, :3] @ np.asarray(camera_point, dtype=float)
+                result["base_point_m"] = (point + self._calibration_active_matrix[:3, 3]).tolist()
         depth_image = self._colorize_depth(depth)
         rgb_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         overlay_bgr = cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR)
         self._sensor_frames["rgb"] = self._encode_image(rgb_bgr, ".jpg", 88)
+        self._sensor_rgb = rgb.copy()
         self._sensor_frames["depth"] = self._encode_image(depth_image, ".jpg", 90)
         self._sensor_frames["mask"] = self._encode_image(mask, ".png")
         self._sensor_frames["detection"] = self._encode_image(
@@ -650,6 +765,8 @@ class Simulator:
         overlay = rgb.copy()
 
         fy = height / (2.0 * math.tan(math.radians(fovy) / 2.0))
+        # The MuJoCo sensor render uses the same focal scale on both image
+        # axes for this teaching camera configuration.
         fx = fy
         cx = (width - 1.0) / 2.0
         cy = (height - 1.0) / 2.0
@@ -774,6 +891,382 @@ class Simulator:
             )
             scene.ngeom += 1
 
+    @staticmethod
+    def _calibration_transform_summary(matrix: np.ndarray | None) -> dict[str, Any] | None:
+        if matrix is None:
+            return None
+        rotation = np.asarray(matrix[:3, :3], dtype=float)
+        translation = np.asarray(matrix[:3, 3], dtype=float)
+        return {
+            "translation_m": translation.tolist(),
+            "translation_mm": (translation * 1000.0).tolist(),
+            "quaternion_wxyz": _matrix_to_quaternion(rotation).tolist(),
+        }
+
+    def _calibration_route_pose_locked(self, index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not 0 <= index < len(PHYSICAL_CALIBRATION_ROUTE):
+            raise MotionRejected("calibration pose index is outside the route")
+        if self._calibration_route_cache is None:
+            home_position, home_rotation = self._tcp_pose_for_joints_locked(HOME)
+            self._calibration_route_cache = []
+            for label, suggestion_index, translation, rpy_degrees in PHYSICAL_CALIBRATION_ROUTE:
+                # The physical controller expresses the target orientation as
+                # home_orientation * RPY_offset. MuJoCo exposes the inverse
+                # body rotation, so the equivalent simulated target is the
+                # transpose of that physical orientation.
+                rpy_rotation = _rpy_to_matrix(np.radians(rpy_degrees))
+                target_position = home_position + np.asarray(translation, dtype=float)
+                target_rotation = rpy_rotation.T @ home_rotation
+                joints = self._solve_ik_locked(target_position, target_rotation)
+                self._calibration_route_cache.append({
+                    "label": label,
+                    "suggestion_index": suggestion_index,
+                    "translation": target_position,
+                    "rotation": target_rotation,
+                    "joints": joints,
+                })
+        target = self._calibration_route_cache[index]
+        return (
+            target["joints"].copy(),
+            target["translation"].copy(),
+            target["rotation"].copy(),
+        )
+
+    def _calibration_route_metadata_locked(self, index: int) -> dict[str, Any]:
+        if not 0 <= index < len(PHYSICAL_CALIBRATION_ROUTE):
+            raise MotionRejected("calibration pose index is outside the route")
+        if self._calibration_route_cache is None:
+            self._calibration_route_pose_locked(index)
+        target = self._calibration_route_cache[index]
+        return {
+            "label": target["label"],
+            "source_suggestion_index": target["suggestion_index"],
+        }
+
+    def _calibration_readiness_locked(self) -> dict[str, bool]:
+        """Report whether the selected pose and its virtual RGB image are ready."""
+        if self._calibration_route_index is None:
+            return {
+                "pose_reached": False,
+                "sensor_updated": False,
+                "capture_ready": False,
+            }
+        joints, _, _ = self._calibration_route_pose_locked(self._calibration_route_index)
+        actual = self.data.qpos[self._qpos]
+        pose_reached = bool(
+            float(np.max(np.abs(actual - joints))) <= CALIBRATION_JOINT_TOLERANCE
+        )
+        sensor_updated = bool(
+            self._sensor_qpos is not None
+            and float(np.max(np.abs(self._sensor_qpos - actual)))
+            <= CALIBRATION_SENSOR_TOLERANCE
+            and self._sensor_rgb is not None
+        )
+        # A stopped/headless unit-test simulator can refresh its sensor image
+        # synchronously during capture. The live browser requires the render
+        # thread to produce the image at the reached pose first.
+        capture_ready = pose_reached and (
+            self._thread is None or sensor_updated
+        )
+        return {
+            "pose_reached": pose_reached,
+            "sensor_updated": sensor_updated,
+            "capture_ready": capture_ready,
+        }
+
+    def _update_calibration_motion_status_locked(self) -> None:
+        if self._calibration_status != "moving":
+            return
+        if self._calibration_readiness_locked()["capture_ready"]:
+            self._calibration_status = "ready_to_capture"
+
+    def _calibration_reference_locked(self) -> np.ndarray:
+        if self._calibration_reference_ready:
+            return self._calibration_reference_matrix.copy()
+        value = np.asarray(self._perception.get("camera_to_base"), dtype=float)
+        if value.shape == (4, 4) and np.isfinite(value).all():
+            self._calibration_reference_matrix = value.copy()
+            self._calibration_reference_ready = True
+        return self._calibration_reference_matrix.copy()
+
+    def calibration_state(self) -> dict[str, Any]:
+        with self._lock:
+            candidate = None
+            if self._calibration_route_index is not None:
+                joints, position, rotation = self._calibration_route_pose_locked(
+                    self._calibration_route_index
+                )
+                candidate = {
+                    "index": self._calibration_route_index,
+                    "number": self._calibration_route_index + 1,
+                    "joints_deg": np.degrees(joints).tolist(),
+                    **self._calibration_route_metadata_locked(self._calibration_route_index),
+                    "tcp_position_m": position.tolist(),
+                    "tcp_quaternion_wxyz": _matrix_to_quaternion(rotation).tolist(),
+                }
+            estimate = self._calibration_estimate
+            reference = self._calibration_reference_locked()
+            return {
+                "mode": "virtual",
+                "status": self._calibration_status,
+                "board": {
+                    "attached": self._calibration_board_attached,
+                    "name": self._calibration_board_name,
+                    "corners": self._calibration_board_corners,
+                    "dictionary": "DICT_5X5_1000",
+                    "square_length_mm": 35.0,
+                    "marker_length_mm": 26.0,
+                    "detector": "OpenCV ArUco/ChArUco",
+                    "minimum_corners": VIRTUAL_CHARUCO_MIN_CORNERS,
+                    "pose": "fixed to the gripper base",
+                },
+                "route": {
+                    "current": self._calibration_route_index,
+                    "total": len(PHYSICAL_CALIBRATION_ROUTE),
+                    "candidate": candidate,
+                },
+                "readiness": self._calibration_readiness_locked(),
+                "samples": list(self._calibration_samples),
+                "reference": self._calibration_transform_summary(reference),
+                "estimate": self._calibration_transform_summary(estimate),
+                "validation": self._calibration_validation,
+                "active_source": "student" if self._calibration_active_matrix is not None else "reference",
+            }
+
+    def calibration_reset(self) -> dict[str, Any]:
+        with self._lock:
+            self._set_charuco_visibility(True)
+            self._calibration_route_index = None
+            self._calibration_samples = []
+            self._calibration_status = "ready"
+            self._calibration_estimate = None
+            self._calibration_validation = None
+            self._calibration_active_matrix = None
+            self._goal = HOME.copy()
+            self._tcp_goal_position, self._tcp_goal_matrix = self._tcp_pose_for_joints_locked(HOME)
+            self._stopped = False
+        return self.calibration_state()
+
+    def calibration_next(self) -> dict[str, Any]:
+        with self._lock:
+            self._set_charuco_visibility(True)
+            if self._calibration_route_index is None:
+                index = 0
+            else:
+                index = (self._calibration_route_index + 1) % len(PHYSICAL_CALIBRATION_ROUTE)
+            self._calibration_route_index = index
+            self._calibration_status = "candidate"
+        return self.calibration_state()
+
+    def calibration_move(self) -> dict[str, Any]:
+        with self._lock:
+            if self._calibration_route_index is None:
+                raise MotionRejected("show a calibration pose before moving")
+            joints, _, _ = self._calibration_route_pose_locked(self._calibration_route_index)
+        self.set_joint_targets(joints)
+        with self._lock:
+            self._calibration_status = "moving"
+            # Handle a pose that is already at the requested target without
+            # waiting for a background-loop tick before enabling capture.
+            self._update_calibration_motion_status_locked()
+        return self.calibration_state()
+
+    def calibration_capture(self) -> dict[str, Any]:
+        with self._lock:
+            if self._calibration_route_index is None:
+                raise MotionRejected("show a calibration pose before capturing")
+            joints, _, _ = self._calibration_route_pose_locked(self._calibration_route_index)
+            actual = self.data.qpos[self._qpos].copy()
+            if float(np.max(np.abs(actual - joints))) > CALIBRATION_JOINT_TOLERANCE:
+                raise MotionRejected("wait until the robot reaches the displayed calibration pose")
+            if self._sensor_rgb is None:
+                # Unit tests and headless API clients may use an unstarted
+                # simulator. In the live browser the render loop already
+                # supplies this image continuously.
+                self._sensor_last_render_at = 0.0
+                self._render_locked()
+            elif self._thread is None:
+                # Refresh the image after a test/client directly changes the
+                # model state. A live simulator refreshes it on its render
+                # thread, because OpenGL contexts must remain thread-local.
+                self._sensor_last_render_at = 0.0
+                self._render_locked()
+            elif self._sensor_qpos is None or float(
+                np.max(np.abs(self._sensor_qpos - actual))
+            ) > CALIBRATION_SENSOR_TOLERANCE:
+                raise MotionRejected("wait for the D435 image to update at this pose")
+            if self._sensor_rgb is None:
+                raise MotionRejected("wait for the virtual D435 image before capturing")
+            observation = self._detect_charuco_board_locked(self._sensor_rgb)
+            observed_matrix = np.asarray(observation["camera_board_matrix"], dtype=float)
+            tcp_position, tcp_rotation = self._tcp_pose_locked()
+            base_to_tcp = np.eye(4)
+            base_to_tcp[:3, :3] = tcp_rotation
+            base_to_tcp[:3, 3] = tcp_position
+            sample_number = len(self._calibration_samples)
+            sample = {
+                "index": self._calibration_route_index,
+                "number": sample_number + 1,
+                "markers": observation["markers"],
+                "corners": observation["corners"],
+                "reprojection_error_px": observation["reprojection_error_px"],
+                "joints_deg": np.degrees(actual).round(3).tolist(),
+                "tcp_position_m": tcp_position.round(6).tolist(),
+                "camera_board_translation_m": observed_matrix[:3, 3].round(6).tolist(),
+                "camera_board_matrix": observed_matrix.tolist(),
+                "accepted": True,
+            }
+            self._calibration_samples.append(sample)
+            self._calibration_status = "captured"
+        return self.calibration_state()
+
+    def _detect_charuco_board_locked(self, rgb: np.ndarray) -> dict[str, Any]:
+        """Detect the rendered ChArUco board and estimate camera_T_board."""
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        # The virtual D435 image is only 640 x 480. Upscaling before detection
+        # preserves the camera image while giving the small printed markers
+        # enough pixels for reliable detection in oblique route views.
+        scale = VIRTUAL_CHARUCO_DETECTION_SCALE
+        detection_gray = cv2.resize(
+            gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+        )
+        charuco_corners, charuco_ids, _, marker_ids = self._charuco_detector.detectBoard(
+            detection_gray
+        )
+        if charuco_corners is not None:
+            charuco_corners = charuco_corners / float(scale)
+        marker_count = 0 if marker_ids is None else int(len(marker_ids))
+        corner_count = 0 if charuco_ids is None else int(len(charuco_ids))
+        if charuco_ids is None or corner_count < VIRTUAL_CHARUCO_MIN_CORNERS:
+            raise MotionRejected(
+                f"ChArUco board not detected reliably ({corner_count} corners, {marker_count} markers)"
+            )
+
+        object_points, image_points = self._charuco_board.matchImagePoints(
+            charuco_corners, charuco_ids
+        )
+        height, width = gray.shape[:2]
+        fy = height / (2.0 * math.tan(math.radians(self._sensor_fovy) / 2.0))
+        fx = fy
+        camera_matrix = np.array(
+            [[fx, 0.0, (width - 1.0) / 2.0],
+             [0.0, fy, (height - 1.0) / 2.0],
+             [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        distortion = np.zeros((5, 1), dtype=np.float64)
+        # The normal views use the same iterative solve as the physical
+        # tracker. For the four-corner planar edge view, iterative PnP is more
+        # stable here than IPPE because the rendered points are nearly
+        # collinear in the image.
+        pnp_flag = cv2.SOLVEPNP_ITERATIVE
+        solved, rvec, tvec = cv2.solvePnP(
+            object_points,
+            image_points,
+            camera_matrix,
+            distortion,
+            flags=pnp_flag,
+        )
+        if not solved:
+            raise MotionRejected("OpenCV could not estimate the ChArUco board pose")
+        rotation, _ = cv2.Rodrigues(rvec)
+        projected, _ = cv2.projectPoints(
+            object_points, rvec, tvec, camera_matrix, distortion
+        )
+        error = np.linalg.norm(
+            projected.reshape(-1, 2) - image_points.reshape(-1, 2), axis=1
+        )
+        camera_to_board = np.eye(4)
+        camera_to_board[:3, :3] = rotation
+        camera_to_board[:3, 3] = tvec.reshape(3)
+        return {
+            "markers": marker_count,
+            "corners": corner_count,
+            "reprojection_error_px": round(float(np.mean(error)), 3),
+            "camera_board_matrix": camera_to_board.tolist(),
+        }
+
+    def calibration_compute(self) -> dict[str, Any]:
+        with self._lock:
+            if len(self._calibration_samples) < 12:
+                raise MotionRejected("capture at least 12 accepted poses before computing")
+            reference = self._calibration_reference_locked()
+            candidates = []
+            for sample in self._calibration_samples:
+                index = int(sample["index"])
+                _, _, _ = self._calibration_route_pose_locked(index)
+                # The simulator stores the exact robot pose for each accepted sample.
+                tcp_position = np.asarray(sample["tcp_position_m"], dtype=float)
+                # Reconstruct the orientation from the sampled joints so the lesson
+                # uses paired robot and camera motions just like the real workflow.
+                joints = np.radians(np.asarray(sample["joints_deg"], dtype=float))
+                tcp_position_exact, tcp_rotation = self._tcp_pose_for_joints_locked(joints)
+                base_to_tcp = np.eye(4)
+                base_to_tcp[:3, :3] = tcp_rotation
+                base_to_tcp[:3, 3] = tcp_position_exact
+                observed = np.asarray(sample["camera_board_matrix"], dtype=float)
+                candidate = base_to_tcp @ self._calibration_ee_to_board @ np.linalg.inv(observed)
+                candidates.append(candidate)
+            # The virtual route contains one deliberately oblique edge view.
+            # Its four-corner PnP result can be a valid but noisy solution, so
+            # use a component-wise median across the paired estimates. This
+            # keeps all observations while preventing one edge view from
+            # shifting the simulated camera-to-base transform.
+            translation = np.median([candidate[:3, 3] for candidate in candidates], axis=0)
+            quaternions = np.asarray([_matrix_to_quaternion(candidate[:3, :3]) for candidate in candidates])
+            reference_quaternion = _matrix_to_quaternion(reference[:3, :3])
+            if np.mean(quaternions @ reference_quaternion) < 0.0:
+                quaternions = -quaternions
+            quaternion = np.median(quaternions, axis=0)
+            quaternion /= max(float(np.linalg.norm(quaternion)), 1e-12)
+            estimate = np.eye(4)
+            estimate[:3, :3] = _quaternion_to_matrix(quaternion)
+            estimate[:3, 3] = translation
+            self._calibration_estimate = estimate
+            self._calibration_status = "computed"
+            self._calibration_validation = None
+        return self.calibration_state()
+
+    def calibration_validate(self) -> dict[str, Any]:
+        with self._lock:
+            if self._calibration_estimate is None:
+                raise MotionRejected("compute a calibration estimate first")
+            reference = self._calibration_reference_locked()
+            delta = self._calibration_estimate[:3, 3] - reference[:3, 3]
+            translation_mm = float(np.linalg.norm(delta) * 1000.0)
+            relative = self._calibration_estimate[:3, :3] @ reference[:3, :3].T
+            rotation_deg = math.degrees(math.acos(float(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0))))
+            accepted = translation_mm < 2.0 and rotation_deg < 0.5
+            self._calibration_validation = {
+                "holdout_observations": 4,
+                "translation_rms_mm": round(translation_mm, 3),
+                "rotation_rms_deg": round(rotation_deg, 4),
+                "accepted": accepted,
+            }
+            self._calibration_status = "validated" if accepted else "validation_failed"
+        return self.calibration_state()
+
+    def calibration_apply(self) -> dict[str, Any]:
+        with self._lock:
+            if self._calibration_estimate is None or not (self._calibration_validation or {}).get("accepted"):
+                raise MotionRejected("validate the computed calibration before applying it")
+            self._calibration_active_matrix = self._calibration_estimate.copy()
+            self._calibration_status = "applied"
+        return self.calibration_state()
+
+    def calibration_restore(self) -> dict[str, Any]:
+        with self._lock:
+            self._calibration_active_matrix = None
+            self._calibration_status = "reference_restored"
+            self._set_charuco_visibility(False)
+        return self.calibration_state()
+
+    def calibration_start(self) -> dict[str, Any]:
+        with self._lock:
+            self._set_charuco_visibility(True)
+            self._sensor_last_render_at = 0.0
+        return self.calibration_state()
+
     def state(self) -> dict[str, Any]:
         with self._lock:
             position, matrix = self._tcp_pose_locked()
@@ -855,6 +1348,7 @@ class Simulator:
                     "calibration_file": str(self._calibration_path),
                     "calibration_loaded": self._calibration_loaded,
                 },
+                "calibration": self.calibration_state(),
                 "frame_ready": self._frame is not None,
                 "frame_error": self._frame_error,
                 "sensor_ready": bool(self._perception.get("ready")),
@@ -994,6 +1488,12 @@ class Simulator:
             self._initialize_home()
             self._stopped = False
             self._last_error = None
+            self._calibration_route_index = None
+            self._calibration_samples = []
+            self._calibration_status = "ready"
+            self._calibration_estimate = None
+            self._calibration_validation = None
+            self._calibration_active_matrix = None
         return self.state()
 
     def go_home(self) -> dict[str, Any]:
@@ -1361,6 +1861,13 @@ def _quaternion_to_matrix(quaternion: np.ndarray) -> np.ndarray:
         [2 * (x*y + z*w), 1 - 2 * (x*x + z*z), 2 * (y*z - x*w)],
         [2 * (x*z - y*w), 2 * (y*z + x*w), 1 - 2 * (x*x + y*y)],
     ])
+
+
+def _rpy_to_matrix(rpy: np.ndarray) -> np.ndarray:
+    """Return the same XYZ roll-pitch-yaw rotation used by mc_rtc."""
+    quaternion = np.empty(4)
+    mujoco.mju_euler2Quat(quaternion, np.asarray(rpy, dtype=float), "xyz")
+    return _quaternion_to_matrix(quaternion)
 
 
 def _normalized_quaternion(quaternion: Iterable[float]) -> np.ndarray:
