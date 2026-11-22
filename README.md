@@ -109,6 +109,32 @@ KINOVA_SIM_HOST=0.0.0.0 simulation/kinova_webapp/run.sh
 Then open `http://ROBOT_PC_IP:8090` from the student laptop. This exposes only
 the simulation application. Do not expose the port to an untrusted network.
 
+### Parallel kinematic instances
+
+For parallel student sessions, use a unique numbered instance for each
+student. The launcher assigns port `8100 + student number` and creates a
+separate state file under `var/instances/`:
+
+```bash
+./simulation/kinova_webapp/run.sh \
+  --backend kinematic \
+  --mode s1 \
+  --instance student01 \
+  --host 0.0.0.0
+```
+
+The launcher prints the URL, for example:
+
+```text
+Instance: student01
+URL: http://ROBOT_PC_IP:8101
+```
+
+Run the command once per student. Use `student02`, `student03`, and so on.
+Each process has its own port and saved actions, sequences, object settings,
+and protection zones. This parallel-instance option is for the kinematic
+backend; the mc_rtc backend remains a single controller instance for now.
+
 ### mc_rtc QP mode
 
 For the simulated robot, use `mc_mujoco`. It advances the MuJoCo model and

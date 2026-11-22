@@ -9,6 +9,9 @@ MODE="${KINOVA_SIM_MODE:-s2}"
 HOST="${KINOVA_SIM_HOST:-127.0.0.1}"
 PORT="${KINOVA_SIM_PORT:-8090}"
 EXTERNAL_MC_RTC="${KINOVA_MC_RTC_EXTERNAL:-0}"
+INSTANCE="${KINOVA_SIM_INSTANCE:-}"
+PORT_EXPLICIT=0
+[[ -n "${KINOVA_SIM_PORT:-}" ]] && PORT_EXPLICIT=1
 
 usage() {
   cat <<'EOF'
@@ -19,11 +22,14 @@ Options:
   --mode MODE              s1 or s2 (default: s2)
   --host HOST              web server host (default: 127.0.0.1)
   --port PORT              web server port (default: 8090)
+  --instance NAME          isolated kinematic instance, e.g. student01
   --external-mc-rtc       connect to an already-running mc_mujoco process
   -h, --help               show this help
 
 Examples:
   ./simulation/kinova_webapp/run.sh --backend kinematic --mode s1
+  ./simulation/kinova_webapp/run.sh --backend kinematic --mode s1 \
+    --instance student01 --host 0.0.0.0
   ./simulation/kinova_webapp/run.sh --backend mc_rtc --mode s2
 
 The mc_rtc backend starts mc_mujoco automatically. For the two-terminal
@@ -52,6 +58,12 @@ while [[ $# -gt 0 ]]; do
     --port)
       [[ $# -ge 2 ]] || { printf '%s\n' '--port requires a value' >&2; exit 2; }
       PORT="$2"
+      PORT_EXPLICIT=1
+      shift 2
+      ;;
+    --instance)
+      [[ $# -ge 2 ]] || { printf '%s\n' '--instance requires a value' >&2; exit 2; }
+      INSTANCE="$2"
       shift 2
       ;;
     --external-mc-rtc)
@@ -69,6 +81,32 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$INSTANCE" ]]; then
+  if [[ "$BACKEND" != "kinematic" ]]; then
+    printf '%s\n' '--instance is supported only with the kinematic backend.' >&2
+    exit 2
+  fi
+  if [[ ! "$INSTANCE" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]]; then
+    printf 'Invalid instance name: %s\n' "$INSTANCE" >&2
+    printf '%s\n' 'Use letters, numbers, hyphens, or underscores (maximum 32 characters).' >&2
+    exit 2
+  fi
+  if [[ "$PORT_EXPLICIT" == "0" ]]; then
+    suffix="${INSTANCE##*[!0-9]}"
+    if [[ -z "$suffix" || "$suffix" == "$INSTANCE" ]]; then
+      printf 'Instance name must end with a number when --port is omitted: %s\n' "$INSTANCE" >&2
+      exit 2
+    fi
+    student_number=$((10#$suffix))
+    base_port="${KINOVA_SIM_BASE_PORT:-8100}"
+    if [[ "$student_number" -lt 1 || "$student_number" -gt 99 ]]; then
+      printf 'Instance number must be between 01 and 99: %s\n' "$INSTANCE" >&2
+      exit 2
+    fi
+    PORT=$((base_port + student_number))
+  fi
+fi
 
 if [[ "$BACKEND" == "kinematic" ]] && pgrep -f '(^|/)(mc_kortex|mc_mujoco)( |$)' >/dev/null; then
   printf 'Stop mc_kortex or mc_mujoco before starting the kinematic simulator.\n' >&2
@@ -139,6 +177,23 @@ if [[ "$MODE" != "s1" && "$MODE" != "s2" ]]; then
 fi
 
 SERVER_ARGS=("${APP}/server.py" --backend "$BACKEND" --mode "$MODE" --host "$HOST" --port "$PORT")
+if [[ -n "$INSTANCE" ]]; then
+  INSTANCE_DATA_DIR="${KINOVA_SIM_INSTANCE_DIR:-${APP}/var/instances}"
+  mkdir -p "$INSTANCE_DATA_DIR"
+  SERVER_ARGS+=(--data "${KINOVA_SIM_DATA:-${INSTANCE_DATA_DIR}/${INSTANCE}.json}")
+fi
+
+if [[ "$HOST" == "0.0.0.0" ]]; then
+  DISPLAY_HOST="${KINOVA_SIM_PUBLIC_HOST:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
+  DISPLAY_HOST="${DISPLAY_HOST:-ROBOT_PC_IP}"
+else
+  DISPLAY_HOST="$HOST"
+fi
+
+if [[ -n "$INSTANCE" ]]; then
+  printf 'Instance: %s\n' "$INSTANCE"
+  printf 'URL: http://%s:%s\n' "$DISPLAY_HOST" "$PORT"
+fi
 
 if [[ "$BACKEND" != "mc_rtc" || "$EXTERNAL_MC_RTC" == "1" ]]; then
   exec "$PYTHON_BIN" "${SERVER_ARGS[@]}"
