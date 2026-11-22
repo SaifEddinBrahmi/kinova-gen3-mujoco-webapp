@@ -14,6 +14,7 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 import cv2
 import mujoco
 import numpy as np
+import yaml
 
 try:  # Support both `python server.py` and package-style test imports.
     from .repository import Repository
@@ -23,6 +24,9 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_PATH = REPO_ROOT / "src/mc_mujoco/robots/kinova_default/xml/gen3_7dof_tp_sim.xml"
+CALIBRATION_PATH = (
+    REPO_ROOT / "calibration/charuco/results/kinova_realsense_eye_on_base.calib"
+)
 JOINT_NAMES = tuple(f"joint_{index}" for index in range(1, 8))
 GRIPPER_JOINTS = (
     ("robotiq_85_left_knuckle_joint", 1.0),
@@ -42,6 +46,48 @@ HOME = np.radians(HOME_DEGREES)
 # object-sized grasp, while 0 and 1 remain fully open and fully closed.
 GRASP_TARGET = 0.35
 RELEASE_TARGET = 0.20
+EXTERNAL_GRASP_DISTANCE = 0.16
+
+DEFAULT_PERCEPTION_CONFIG = {
+    "h_min": 65,
+    "h_max": 100,
+    "s_min": 60,
+    "v_min": 35,
+    "min_area": 250,
+}
+SENSOR_VIEWS = ("rgb", "depth", "mask", "detection")
+SIMULATION_MODES = {
+    "s1": {
+        "title": "S1 · Robot Motion and Programming",
+        "description": "Joint, Cartesian, gripper, sequence, object, and safety-zone exercises.",
+        "perception_enabled": False,
+    },
+    "s2": {
+        "title": "S2 · Vision-Guided Manipulation",
+        "description": "S1 exercises plus the calibrated virtual D435 and perception tasks.",
+        "perception_enabled": True,
+    },
+}
+
+
+def _load_eye_to_hand_pose(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Load base-to-camera_link translation and MuJoCo wxyz quaternion."""
+    with path.open("r", encoding="utf-8") as stream:
+        document = yaml.safe_load(stream)
+    transform = document["transform"]
+    translation = transform["translation"]
+    rotation = transform["rotation"]
+    position = np.array(
+        [translation["x"], translation["y"], translation["z"]], dtype=float
+    )
+    quaternion = np.array(
+        [rotation["w"], rotation["x"], rotation["y"], rotation["z"]],
+        dtype=float,
+    )
+    norm = float(np.linalg.norm(quaternion))
+    if norm < 1e-9 or not np.all(np.isfinite(position)):
+        raise ValueError("eye-to-hand calibration contains an invalid transform")
+    return position, quaternion / norm
 
 
 class MotionRejected(ValueError):
@@ -58,10 +104,43 @@ class Simulator:
         model_path: str | Path = MODEL_PATH,
         autostart: bool = True,
         render_size: tuple[int, int] = (640, 480),
+        mode: str = "s2",
     ):
         self.repository = repository
         self.model_path = Path(model_path).resolve()
         self.model = mujoco.MjModel.from_xml_path(str(self.model_path))
+        self._mode = self._validate_mode(mode)
+        self._perception_enabled = SIMULATION_MODES[self._mode]["perception_enabled"]
+        self._d435_geom_ids = self._find_d435_geoms()
+        self._d435_geom_alpha = {
+            geom_id: float(self.model.geom_rgba[geom_id, 3])
+            for geom_id in self._d435_geom_ids
+        }
+        self._set_d435_visibility(self._perception_enabled)
+        self._calibration_path = CALIBRATION_PATH
+        self._calibration_loaded = False
+        self._camera_link_position = np.zeros(3)
+        self._camera_link_quaternion = np.array([1.0, 0.0, 0.0, 0.0])
+        camera_body = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_BODY, "d435_camera_link"
+        )
+        if camera_body >= 0:
+            self._camera_link_position = self.model.body_pos[camera_body].copy()
+            self._camera_link_quaternion = self.model.body_quat[camera_body].copy()
+            if self._calibration_path.exists():
+                try:
+                    position, quaternion = _load_eye_to_hand_pose(
+                        self._calibration_path
+                    )
+                    self.model.body_pos[camera_body] = position
+                    self.model.body_quat[camera_body] = quaternion
+                    self._camera_link_position = position
+                    self._camera_link_quaternion = quaternion
+                    self._calibration_loaded = True
+                except (KeyError, TypeError, ValueError, yaml.YAMLError):
+                    # Keep the XML fallback pose so the teaching simulator is
+                    # still usable when a calibration file is incomplete.
+                    pass
         table_geom = mujoco.mj_name2id(
             self.model, mujoco.mjtObj.mjOBJ_GEOM, "tp_table_top"
         )
@@ -79,7 +158,32 @@ class Simulator:
         self._frame_error: str | None = None
         self._render_disabled = False
         self.render_size = render_size
-        self._camera_default_distance = 1.65
+        self._sensor_renderer: mujoco.Renderer | None = None
+        self._sensor_frames: dict[str, bytes | None] = {
+            view: None for view in SENSOR_VIEWS
+        }
+        self._sensor_error: str | None = None
+        self._sensor_last_render_at = 0.0
+        self._sensor_period = 0.10
+        self._sensor_size = (640, 480)
+        self._sensor_camera_id = self._id(
+            mujoco.mjtObj.mjOBJ_CAMERA, "d435_color"
+        )
+        self._sensor_fovy = float(self.model.cam_fovy[self._sensor_camera_id])
+        self._perception_config = dict(DEFAULT_PERCEPTION_CONFIG)
+        self._perception: dict[str, Any] = {
+            "ready": False,
+            "detected": False,
+            "error": "sensor frame is not ready",
+            "config": dict(self._perception_config),
+        }
+        self._camera_default_lookat = np.array([0.48, 0.0, 0.46], dtype=float)
+        self._camera_default_azimuth = 135.0
+        self._camera_default_elevation = -22.0
+        self._camera_default_distance = 2.10
+        self._camera_lookat = self._camera_default_lookat.copy()
+        self._camera_azimuth = self._camera_default_azimuth
+        self._camera_elevation = self._camera_default_elevation
         self._camera_distance = self._camera_default_distance
         self._camera_min_distance = 0.65
         self._camera_max_distance = 3.0
@@ -133,6 +237,53 @@ class Simulator:
         if autostart:
             self.start()
 
+    @staticmethod
+    def _validate_mode(mode: str) -> str:
+        value = str(mode or "s2").strip().lower()
+        if value not in SIMULATION_MODES:
+            raise ValueError(f"simulation mode must be one of: {', '.join(SIMULATION_MODES)}")
+        return value
+
+    def _find_d435_geoms(self) -> tuple[int, ...]:
+        ids = []
+        for index in range(self.model.ngeom):
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, index) or ""
+            if name.startswith("d435_"):
+                ids.append(index)
+        return tuple(ids)
+
+    def _set_d435_visibility(self, visible: bool) -> None:
+        for geom_id in self._d435_geom_ids:
+            self.model.geom_rgba[geom_id, 3] = (
+                self._d435_geom_alpha[geom_id] if visible else 0.0
+            )
+
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        value = self._validate_mode(mode)
+        with self._lock:
+            if value == self._mode:
+                return self.state()
+            self._mode = value
+            self._perception_enabled = SIMULATION_MODES[value]["perception_enabled"]
+            self._set_d435_visibility(self._perception_enabled)
+            self._sensor_last_render_at = 0.0
+            self._sensor_frames = {view: None for view in SENSOR_VIEWS}
+            if not self._perception_enabled:
+                self._perception = {
+                    "ready": False,
+                    "detected": False,
+                    "error": "Vision is disabled in S1 mode",
+                    "config": dict(self._perception_config),
+                }
+            else:
+                self._perception = {
+                    "ready": False,
+                    "detected": False,
+                    "error": "sensor frame is not ready",
+                    "config": dict(self._perception_config),
+                }
+            return self.state()
+
     def _id(self, kind: mujoco.mjtObj, name: str) -> int:
         value = mujoco.mj_name2id(self.model, kind, name)
         if value < 0:
@@ -170,6 +321,9 @@ class Simulator:
             if self._renderer is not None:
                 self._renderer.close()
                 self._renderer = None
+            if self._sensor_renderer is not None:
+                self._sensor_renderer.close()
+                self._sensor_renderer = None
 
     def __enter__(self) -> "Simulator":
         return self
@@ -332,9 +486,10 @@ class Simulator:
                 self._renderer = mujoco.Renderer(self.model, height=height, width=width)
             camera = mujoco.MjvCamera()
             camera.type = mujoco.mjtCamera.mjCAMERA_FREE
-            camera.lookat[:] = (0.30, 0.0, 0.30)
+            camera.lookat[:] = self._camera_lookat
             camera.distance = self._camera_distance
-            camera.azimuth, camera.elevation = 135.0, -20.0
+            camera.azimuth = self._camera_azimuth
+            camera.elevation = self._camera_elevation
             self._renderer.update_scene(self.data, camera=camera)
             self._append_zone_geometries_locked()
             rgb = self._renderer.render()
@@ -342,12 +497,261 @@ class Simulator:
             if ok:
                 self._frame = encoded.tobytes()
                 self._frame_error = None
+            now = time.monotonic()
+            if self._perception_enabled and now - self._sensor_last_render_at >= self._sensor_period:
+                try:
+                    self._render_sensor_locked()
+                    self._sensor_last_render_at = now
+                except Exception as exc:
+                    self._sensor_error = str(exc)
+                    self._perception = {
+                        "ready": False,
+                        "detected": False,
+                        "error": str(exc),
+                        "config": dict(self._perception_config),
+                    }
+                    if self._sensor_renderer is not None:
+                        self._sensor_renderer.close()
+                        self._sensor_renderer = None
+            elif not self._perception_enabled:
+                self._sensor_frames = {view: None for view in SENSOR_VIEWS}
         except Exception as exc:  # Rendering may be unavailable on a headless host.
             self._frame_error = str(exc)
             self._render_disabled = True
             if self._renderer is not None:
                 self._renderer.close()
                 self._renderer = None
+
+    def _sensor_camera(self) -> mujoco.MjvCamera:
+        camera = mujoco.MjvCamera()
+        camera.type = mujoco.mjtCamera.mjCAMERA_FIXED
+        camera.fixedcamid = self._sensor_camera_id
+        return camera
+
+    @staticmethod
+    def _encode_image(image: np.ndarray, extension: str, quality: int = 90) -> bytes | None:
+        parameters = (
+            [cv2.IMWRITE_JPEG_QUALITY, quality]
+            if extension.lower() in (".jpg", ".jpeg")
+            else []
+        )
+        ok, encoded = cv2.imencode(extension, image, parameters)
+        return encoded.tobytes() if ok else None
+
+    def _render_sensor_locked(self) -> None:
+        width, height = self._sensor_size
+        if self._sensor_renderer is None:
+            self._sensor_renderer = mujoco.Renderer(
+                self.model, height=height, width=width
+            )
+        camera = self._sensor_camera()
+        self._sensor_renderer.disable_depth_rendering()
+        self._sensor_renderer.update_scene(self.data, camera=camera)
+        rgb = self._sensor_renderer.render().copy()
+
+        scene_cameras = self._sensor_renderer.scene.camera
+        # MuJoCo stores a stereo pair even for this monoscopic offscreen view.
+        # The rendered optical center is the midpoint between the two eyes.
+        camera_position = np.mean(
+            [np.asarray(scene_cameras[index].pos, dtype=float) for index in (0, 1)],
+            axis=0,
+        )
+        camera_forward = np.mean(
+            [np.asarray(scene_cameras[index].forward, dtype=float) for index in (0, 1)],
+            axis=0,
+        )
+        camera_up = np.mean(
+            [np.asarray(scene_cameras[index].up, dtype=float) for index in (0, 1)],
+            axis=0,
+        )
+
+        self._sensor_renderer.enable_depth_rendering()
+        self._sensor_renderer.update_scene(self.data, camera=camera)
+        depth = self._sensor_renderer.render().copy()
+        self._sensor_renderer.disable_depth_rendering()
+
+        self._update_perception_locked(
+            rgb,
+            depth,
+            camera_position,
+            camera_forward,
+            camera_up,
+        )
+        self._sensor_error = None
+
+    def _update_perception_locked(
+        self,
+        rgb: np.ndarray,
+        depth: np.ndarray,
+        camera_position: np.ndarray,
+        camera_forward: np.ndarray,
+        camera_up: np.ndarray,
+    ) -> None:
+        result, mask, overlay = self._detect_object(
+            rgb,
+            depth,
+            camera_position,
+            camera_forward,
+            camera_up,
+            self._perception_config,
+            self._sensor_fovy,
+        )
+        depth_image = self._colorize_depth(depth)
+        rgb_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        overlay_bgr = cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR)
+        self._sensor_frames["rgb"] = self._encode_image(rgb_bgr, ".jpg", 88)
+        self._sensor_frames["depth"] = self._encode_image(depth_image, ".jpg", 90)
+        self._sensor_frames["mask"] = self._encode_image(mask, ".png")
+        self._sensor_frames["detection"] = self._encode_image(
+            overlay_bgr, ".jpg", 90
+        )
+        result["config"] = dict(self._perception_config)
+        self._perception = result
+
+    @staticmethod
+    def _colorize_depth(depth: np.ndarray) -> np.ndarray:
+        finite = np.isfinite(depth) & (depth > 0.0)
+        normalized = np.zeros(depth.shape, dtype=np.uint8)
+        if np.any(finite):
+            clipped = np.clip(depth, 0.20, 1.50)
+            normalized[finite] = np.uint8(
+                np.clip((1.50 - clipped[finite]) / 1.30 * 255.0, 0.0, 255.0)
+            )
+        colored = cv2.applyColorMap(normalized, cv2.COLORMAP_TURBO)
+        colored[~finite] = 0
+        return colored
+
+    @staticmethod
+    def _detect_object(
+        rgb: np.ndarray,
+        depth: np.ndarray,
+        camera_position: np.ndarray,
+        camera_forward: np.ndarray,
+        camera_up: np.ndarray,
+        config: dict[str, int],
+        fovy: float,
+    ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+        height, width = rgb.shape[:2]
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        lower = np.array(
+            [config["h_min"], config["s_min"], config["v_min"]], dtype=np.uint8
+        )
+        upper = np.array([config["h_max"], 255, 255], dtype=np.uint8)
+        mask = cv2.inRange(hsv, lower, upper)
+        kernel = np.ones((5, 5), dtype=np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours = [
+            contour
+            for contour in contours
+            if cv2.contourArea(contour) >= float(config["min_area"])
+        ]
+        overlay = rgb.copy()
+
+        fy = height / (2.0 * math.tan(math.radians(fovy) / 2.0))
+        fx = fy
+        cx = (width - 1.0) / 2.0
+        cy = (height - 1.0) / 2.0
+        forward = camera_forward / np.linalg.norm(camera_forward)
+        up = camera_up / np.linalg.norm(camera_up)
+        right = np.cross(forward, up)
+        right /= np.linalg.norm(right)
+        down = -up
+        rotation_camera_to_base = np.column_stack((right, down, forward))
+        camera_to_base = np.eye(4)
+        camera_to_base[:3, :3] = rotation_camera_to_base
+        camera_to_base[:3, 3] = camera_position
+
+        result: dict[str, Any] = {
+            "ready": True,
+            "detected": False,
+            "error": None,
+            "image_size": {"width": width, "height": height},
+            "intrinsics": {"fx": fx, "fy": fy, "cx": cx, "cy": cy},
+            "camera_to_base": camera_to_base.tolist(),
+            "camera_pose": {
+                "position": camera_position.tolist(),
+                "forward": forward.tolist(),
+                "up": up.tolist(),
+            },
+        }
+        if not contours:
+            cv2.putText(
+                overlay,
+                "OBJECT NOT DETECTED",
+                (18, 34),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (230, 70, 70),
+                2,
+                cv2.LINE_AA,
+            )
+            return result, mask, overlay
+
+        contour = max(contours, key=cv2.contourArea)
+        moments = cv2.moments(contour)
+        if abs(moments["m00"]) < 1e-9:
+            return result, mask, overlay
+        u = int(round(moments["m10"] / moments["m00"]))
+        v = int(round(moments["m01"] / moments["m00"]))
+        u = int(np.clip(u, 0, width - 1))
+        v = int(np.clip(v, 0, height - 1))
+        local = np.zeros(mask.shape, dtype=np.uint8)
+        cv2.circle(local, (u, v), 6, 255, -1)
+        valid = (local > 0) & (mask > 0) & np.isfinite(depth) & (depth > 0.0)
+        if not np.any(valid):
+            valid = (mask > 0) & np.isfinite(depth) & (depth > 0.0)
+        if not np.any(valid):
+            result["error"] = "detected mask has no valid depth"
+            return result, mask, overlay
+
+        z = float(np.median(depth[valid]))
+        camera_point = np.array(
+            [(u - cx) * z / fx, (v - cy) * z / fy, z], dtype=float
+        )
+        base_point = camera_position + rotation_camera_to_base @ camera_point
+        x, y, box_width, box_height = cv2.boundingRect(contour)
+        area = float(cv2.contourArea(contour))
+        fill_ratio = area / max(float(box_width * box_height), 1.0)
+
+        cv2.drawContours(overlay, [contour], -1, (40, 220, 80), 2)
+        cv2.drawMarker(
+            overlay,
+            (u, v),
+            (255, 220, 30),
+            cv2.MARKER_CROSS,
+            22,
+            2,
+        )
+        cv2.putText(
+            overlay,
+            f"u={u} v={v}  z={z:.3f} m",
+            (max(10, x), max(24, y - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 230, 60),
+            2,
+            cv2.LINE_AA,
+        )
+        result.update(
+            {
+                "detected": True,
+                "pixel": {"u": u, "v": v},
+                "depth_m": z,
+                "camera_point_m": camera_point.tolist(),
+                "base_point_m": base_point.tolist(),
+                "mask_area_px": area,
+                "fill_ratio": fill_ratio,
+                "bounding_box": {
+                    "x": x,
+                    "y": y,
+                    "width": box_width,
+                    "height": box_height,
+                },
+            }
+        )
+        return result, mask, overlay
 
     def _append_zone_geometries_locked(self) -> None:
         if self.repository is None or self._renderer is None:
@@ -432,15 +836,158 @@ class Simulator:
                     "yaw": math.degrees(object_yaw),
                 },
                 "speed_scale": self._speed_scale,
+                "mode": self._mode,
+                "mode_title": SIMULATION_MODES[self._mode]["title"],
+                "mode_description": SIMULATION_MODES[self._mode]["description"],
+                "perception_enabled": self._perception_enabled,
                 "camera_distance": self._camera_distance,
+                "workspace_camera": {
+                    "lookat": self._camera_lookat.tolist(),
+                    "azimuth": self._camera_azimuth,
+                    "elevation": self._camera_elevation,
+                    "distance": self._camera_distance,
+                },
+                "perception_camera": {
+                    "model": "Intel RealSense D435",
+                    "frame": "camera_link",
+                    "position": self._camera_link_position.tolist(),
+                    "quaternion_wxyz": self._camera_link_quaternion.tolist(),
+                    "calibration_file": str(self._calibration_path),
+                    "calibration_loaded": self._calibration_loaded,
+                },
                 "frame_ready": self._frame is not None,
                 "frame_error": self._frame_error,
+                "sensor_ready": bool(self._perception.get("ready")),
+                "sensor_error": self._sensor_error,
                 "error": self._last_error,
             }
 
     def frame(self) -> bytes | None:
         with self._lock:
             return self._frame
+
+    def sensor_frame(self, view: str) -> bytes | None:
+        name = str(view).lower()
+        if name not in SENSOR_VIEWS:
+            raise MotionRejected(f"unknown sensor view: {view}")
+        with self._lock:
+            if not self._perception_enabled:
+                return None
+            return self._sensor_frames[name]
+
+    def perception(self) -> dict[str, Any]:
+        with self._lock:
+            result = dict(self._perception)
+            for key in ("pixel", "intrinsics", "camera_pose", "bounding_box"):
+                if key in result:
+                    result[key] = dict(result[key])
+            for key in ("camera_point_m", "base_point_m", "camera_to_base"):
+                if key in result:
+                    result[key] = np.asarray(result[key]).tolist()
+            result["config"] = dict(self._perception_config)
+            result["mode"] = self._mode
+            result["enabled"] = self._perception_enabled
+            if not self._perception_enabled:
+                result["error"] = "Vision is disabled in S1 mode"
+            return result
+
+    def set_perception_config(self, values: Any) -> dict[str, Any]:
+        if not isinstance(values, dict):
+            raise MotionRejected("perception configuration must be an object")
+        if not self._perception_enabled:
+            raise MotionRejected("Vision is disabled in S1 mode")
+        updated = dict(self._perception_config)
+        limits = {
+            "h_min": (0, 179),
+            "h_max": (0, 179),
+            "s_min": (0, 255),
+            "v_min": (0, 255),
+            "min_area": (1, 100000),
+        }
+        for key, (minimum, maximum) in limits.items():
+            if key not in values:
+                continue
+            try:
+                value = int(values[key])
+            except (TypeError, ValueError) as exc:
+                raise MotionRejected(f"{key} must be an integer") from exc
+            if not minimum <= value <= maximum:
+                raise MotionRejected(f"{key} must be between {minimum} and {maximum}")
+            updated[key] = value
+        if updated["h_min"] > updated["h_max"]:
+            raise MotionRejected("h_min cannot be greater than h_max")
+        with self._lock:
+            self._perception_config = updated
+            self._perception["config"] = dict(updated)
+            self._sensor_last_render_at = 0.0
+            return self.perception()
+
+    def reset_perception_config(self) -> dict[str, Any]:
+        with self._lock:
+            self._perception_config = dict(DEFAULT_PERCEPTION_CONFIG)
+            self._perception["config"] = dict(self._perception_config)
+            self._sensor_last_render_at = 0.0
+            return self.perception()
+
+    def refresh_frame(self) -> None:
+        """Render the current mirror state from its owning render thread."""
+        with self._lock:
+            self._render_disabled = False
+            self._render_locked()
+
+    def sync_from_external(
+        self,
+        joints: Iterable[float],
+        gripper: float | None = None,
+        *,
+        object_grasped: bool | None = None,
+        render: bool = True,
+    ) -> None:
+        """Update the browser render from an external controller state.
+
+        In QP mode mc_rtc owns the robot. This method deliberately updates only
+        the read-only visual mirror and never advances physics or sends a
+        command back to mc_rtc.
+        """
+        values = _vector(joints, 7, "external joints")
+        with self._lock:
+            self.data.qpos[self._qpos] = values
+            self.data.qvel[self._dofs] = 0.0
+            if gripper is not None:
+                self._gripper_reference = float(np.clip(gripper, 0.0, 1.0))
+                self._gripper_target = self._gripper_reference
+                gripper_position = self._gripper_signs * self._gripper_reference * 0.8
+                self.data.qpos[self._gripper_qposes] = gripper_position
+                self.data.qvel[self._gripper_dofs] = 0.0
+            mujoco.mj_forward(self.model, self.data)
+            if object_grasped is True and not self._object_grasped:
+                tcp_position, tcp_matrix = self._tcp_pose_locked()
+                object_position = self.data.xpos[self._object_body].copy()
+                object_matrix = self.data.xmat[self._object_body].reshape(3, 3).copy()
+                self._grasp_relative_position = tcp_matrix.T @ (object_position - tcp_position)
+                # The mc_rtc controller is authoritative for the grasp phase,
+                # while this browser model is only a visual mirror. Keep a
+                # proximity gate so a delayed status packet cannot teleport
+                # the object, but do not apply the mirror's stricter pad-frame
+                # geometry test: the mirror TCP and the controller TCP are
+                # represented by different kinematic interfaces.
+                close_enough = float(np.linalg.norm(object_position - tcp_position)) <= EXTERNAL_GRASP_DISTANCE
+                if close_enough:
+                    self._grasp_relative_matrix = tcp_matrix.T @ object_matrix
+                    self._object_grasped = True
+            elif object_grasped is False and self._object_grasped:
+                self._place_grasped_object_locked()
+                self._object_grasped = False
+            if self._object_grasped:
+                self._place_grasped_object_locked()
+            # _place_grasped_object_locked writes qpos directly. Refresh the
+            # derived body transforms before the browser reads the new frame;
+            # otherwise the object appears one telemetry packet behind.
+            if object_grasped is not None:
+                mujoco.mj_forward(self.model, self.data)
+            if render:
+                self._render_disabled = False
+                self._render_locked()
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
@@ -479,6 +1026,9 @@ class Simulator:
             raise MotionRejected("camera zoom delta must be finite")
         with self._lock:
             if reset:
+                self._camera_lookat = self._camera_default_lookat.copy()
+                self._camera_azimuth = self._camera_default_azimuth
+                self._camera_elevation = self._camera_default_elevation
                 self._camera_distance = self._camera_default_distance
             else:
                 self._camera_distance = float(np.clip(
@@ -486,6 +1036,32 @@ class Simulator:
                     self._camera_min_distance,
                     self._camera_max_distance,
                 ))
+            self._render_disabled = False
+        return self.state()
+
+    def move_camera(
+        self,
+        *,
+        azimuth: float = 0.0,
+        elevation: float = 0.0,
+        pan_x: float = 0.0,
+        pan_y: float = 0.0,
+    ) -> dict[str, Any]:
+        """Orbit or pan the free workspace camera without moving the D435."""
+        values = np.asarray([azimuth, elevation, pan_x, pan_y], dtype=float)
+        if not np.all(np.isfinite(values)):
+            raise MotionRejected("camera movement values must be finite")
+        with self._lock:
+            self._camera_azimuth = float((self._camera_azimuth + values[0]) % 360.0)
+            self._camera_elevation = float(
+                np.clip(self._camera_elevation + values[1], -85.0, 85.0)
+            )
+            angle = math.radians(self._camera_azimuth)
+            screen_right = np.array([math.cos(angle), math.sin(angle), 0.0])
+            self._camera_lookat += screen_right * values[2]
+            self._camera_lookat[2] = float(
+                np.clip(self._camera_lookat[2] + values[3], -0.10, 1.50)
+            )
             self._render_disabled = False
         return self.state()
 

@@ -1,0 +1,5 @@
+---
+# The real-robot controller configuration contains an Encoder observer for
+# hardware feedback. MuJoCo supplies simulated encoders directly to mc_rtc,
+# so the hardware observer must not be created during simulation startup.
+ObserverPipelines: []

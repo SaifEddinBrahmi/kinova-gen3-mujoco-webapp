@@ -27,6 +27,10 @@
         <span class="status-label">TCP</span>
         <strong id="tcp-state">X -- &nbsp; Y -- &nbsp; Z --</strong>
       </div>
+      <div class="status-item gripper-status">
+        <span class="status-label">Gripper</span>
+        <strong id="gripper-summary">--</strong>
+      </div>
     </div>
 
     <div class="global-actions">
@@ -40,7 +44,9 @@
   </header>
 
   <div class="simulation-boundary" role="note">
-    Simulation only. This console never connects to the physical robot.
+    <span id="simulation-boundary">Simulation only. This console never connects to the physical robot.</span>
+    <span id="mode-badge" class="mode-badge">S2 · Vision</span>
+    <span id="backend-badge" class="backend-badge">Kinematic</span>
   </div>
 
   <main class="workspace">
@@ -48,7 +54,7 @@
       <div class="section-heading camera-heading">
         <div>
           <h1 id="camera-title">Live workspace</h1>
-          <p>MuJoCo workcell view</p>
+          <p id="camera-subtitle">MuJoCo workcell view</p>
         </div>
         <div class="camera-heading-actions">
           <div class="camera-state"><span class="live-dot" aria-hidden="true"></span> Live</div>
@@ -59,9 +65,25 @@
           </div>
         </div>
       </div>
-      <div class="camera-frame" id="camera-frame" title="Use the mouse wheel to zoom">
-        <img id="live-frame" src="/api/frame.jpg" alt="Live view of the Kinova robot workspace">
+      <div class="camera-view-switch" id="camera-view-switch" role="group" aria-label="Camera view">
+        <button class="camera-view-button active" type="button" data-camera-view="workspace" aria-pressed="true">Workspace</button>
+        <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="rgb" aria-pressed="false">D435 RGB</button>
+        <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="depth" aria-pressed="false">Depth</button>
+        <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="mask" aria-pressed="false">Mask</button>
+        <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="detection" aria-pressed="false">Detection</button>
+      </div>
+      <div class="camera-frame workspace-view" id="camera-frame" title="Drag to orbit, Shift-drag to pan, and use the wheel to zoom">
+        <img id="live-frame" src="/api/frame.jpg" alt="Live view of the Kinova robot workspace" draggable="false">
+        <div id="mc-rtc-view" class="mc-rtc-view" hidden></div>
         <div id="camera-error" class="camera-error" hidden>Camera feed unavailable</div>
+      </div>
+      <div id="motion-statusbar" class="motion-statusbar" role="status" aria-live="polite">
+        <span id="motion-state-dot" class="status-dot paused" aria-hidden="true"></span>
+        <div class="motion-status-copy">
+          <strong id="motion-state">Ready</strong>
+          <span id="motion-detail">Waiting for a command</span>
+        </div>
+        <button id="cancel-motion-button" class="button secondary" type="button" hidden>Cancel sequence</button>
       </div>
     </section>
 
@@ -69,6 +91,7 @@
       <nav class="tabs" role="tablist" aria-label="Control sections">
         <button class="tab active" id="tab-actions" type="button" role="tab" aria-selected="true" aria-controls="panel-actions" data-tab="actions">Actions</button>
         <button class="tab" id="tab-sequences" type="button" role="tab" aria-selected="false" aria-controls="panel-sequences" data-tab="sequences">Sequences</button>
+        <button class="tab" id="tab-vision" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-vision" data-tab="vision">Vision</button>
         <button class="tab" id="tab-object" type="button" role="tab" aria-selected="false" aria-controls="panel-object" data-tab="object">Object</button>
         <button class="tab" id="tab-zones" type="button" role="tab" aria-selected="false" aria-controls="panel-zones" data-tab="zones">Zones</button>
       </nav>
@@ -77,12 +100,28 @@
         <section class="tab-panel active" id="panel-actions" role="tabpanel" aria-labelledby="tab-actions">
           <div id="actions-library">
             <div class="section-heading action-page-heading">
-              <div><h2>Actions</h2><p>Saved joint, pose, and end-effector commands</p></div>
+              <div><h2>Actions <span id="actions-count" class="count-badge">0</span></h2><p>Saved joint, pose, and end-effector commands</p></div>
               <div class="action-file-tools">
                 <button id="action-import-button" class="button secondary" type="button">Import</button>
                 <button id="action-export-button" class="button secondary" type="button">Export</button>
                 <input id="action-import-file" type="file" accept="application/json,.json" hidden>
               </div>
+            </div>
+            <div class="library-toolbar">
+              <label class="filter-field">
+                <span class="sr-only">Filter actions by name</span>
+                <input id="action-search" type="search" placeholder="Filter actions" autocomplete="off">
+              </label>
+              <label class="filter-field type-filter">
+                <span class="sr-only">Filter actions by type</span>
+                <select id="action-type-filter">
+                  <option value="all">All types</option>
+                  <option value="joint">Joint angles</option>
+                  <option value="cartesian">Pose</option>
+                  <option value="gripper">End effector</option>
+                  <option value="pick_place">Pick &amp; place</option>
+                </select>
+              </label>
             </div>
             <div id="actions-list" class="action-card-grid" aria-live="polite"></div>
             <div class="action-create">
@@ -90,6 +129,7 @@
                 <button type="button" data-new-action="cartesian"><span class="create-icon">XYZ</span><span>Pose</span></button>
                 <button type="button" data-new-action="joint"><span class="create-icon">∠</span><span>Joint Angles</span></button>
                 <button type="button" data-new-action="gripper"><span class="create-icon">EE</span><span>End Effector</span></button>
+                <button type="button" data-new-action="pick_place"><span class="create-icon">PP</span><span>Pick &amp; Place</span></button>
               </div>
               <button id="action-add-button" class="floating-add" type="button" aria-label="Create action" aria-expanded="false" title="Create action">+</button>
             </div>
@@ -130,6 +170,41 @@
               <p class="parameter-note">This action changes only the gripper. The arm remains at its current target.</p>
             </section>
 
+            <section id="action-pick-place-editor" class="inline-type-editor" hidden>
+              <div class="panel-toolbar"><div><h2>QP pick and place</h2><p>One guarded action: approach, grasp, lift, move, release, and retreat.</p></div></div>
+              <div class="pick-place-grid">
+                <fieldset class="pick-place-fieldset">
+                  <legend>Pregrasp position (mm)</legend>
+                  <label>X<input name="pregrasp_x" type="number" step="1" value="650" required></label>
+                  <label>Y<input name="pregrasp_y" type="number" step="1" value="0" required></label>
+                  <label>Z<input name="pregrasp_z" type="number" step="1" value="220" required></label>
+                </fieldset>
+                <fieldset class="pick-place-fieldset">
+                  <legend>Grasp position (mm)</legend>
+                  <label>X<input name="grasp_x" type="number" step="1" value="650" required></label>
+                  <label>Y<input name="grasp_y" type="number" step="1" value="0" required></label>
+                  <label>Z<input name="grasp_z" type="number" step="1" value="72" required></label>
+                </fieldset>
+                <fieldset class="pick-place-fieldset">
+                  <legend>Grasp orientation (deg)</legend>
+                  <label>Roll<input name="grasp_roll" type="number" step="1" value="0" required></label>
+                  <label>Pitch<input name="grasp_pitch" type="number" step="1" value="0" required></label>
+                  <label>Yaw<input name="grasp_yaw" type="number" step="1" value="0" required></label>
+                </fieldset>
+                <fieldset class="pick-place-fieldset">
+                  <legend>Destination offset (mm)</legend>
+                  <label>X<input name="offset_x" type="number" step="1" value="0" required></label>
+                  <label>Y<input name="offset_y" type="number" step="1" value="-150" required></label>
+                  <label>Z<input name="offset_z" type="number" step="1" value="0" required></label>
+                </fieldset>
+              </div>
+              <div class="pick-place-command-grid">
+                <label class="field">Open command (0-1)<input name="open_command" type="number" min="0" max="1" step="0.01" value="0" required></label>
+                <label class="field">Close command (0-1)<input name="close_command" type="number" min="0" max="1" step="0.01" value="0.35" required></label>
+              </div>
+              <p class="parameter-note">Positions are in the robot-base frame. The QP controller applies the gripper TCP offset and keeps the gripper partially open at the close command.</p>
+            </section>
+
             <label class="speed-control inline-speed-control" for="speed-slider">
               <span><strong>Motion speed</strong><output id="speed-value">50%</output></span>
               <input id="speed-slider" type="range" min="10" max="100" step="10" value="50">
@@ -144,10 +219,22 @@
         </section>
 
         <section class="tab-panel" id="panel-sequences" role="tabpanel" aria-labelledby="tab-sequences" hidden>
-          <div class="section-heading">
-            <div><h2>Sequences</h2><p>Run saved actions in a defined order</p></div>
+          <div id="sequences-library">
+            <div class="section-heading action-page-heading">
+              <div><h2>Sequences <span id="sequences-count" class="count-badge">0</span></h2><p>Run saved actions in a defined order</p></div>
+              <button id="sequence-new-button" class="button primary" type="button">New sequence</button>
+            </div>
+            <div id="sequences-list" class="resource-list" aria-live="polite"></div>
           </div>
-          <form id="sequence-form" class="editor-form sequence-form">
+
+          <form id="sequence-form" class="inline-action-editor sequence-form" hidden>
+            <div class="inline-editor-heading span-2">
+              <button id="sequence-editor-back" class="back-button" type="button" aria-label="Back to sequences">←</button>
+              <div>
+                <span class="action-kind">Sequence</span>
+                <h2 id="sequence-editor-title">New sequence</h2>
+              </div>
+            </div>
             <label class="field span-2">Name<input name="name" type="text" maxlength="60" placeholder="Inspection cycle" required></label>
             <fieldset class="action-picker span-2">
               <legend>Available actions</legend>
@@ -161,12 +248,81 @@
               <legend>Sequence steps</legend>
               <div id="sequence-step-list" class="picker-list"></div>
             </fieldset>
+            <div id="sequence-compatibility" class="compatibility-status span-2" role="status" aria-live="polite">
+              <span class="compatibility-icon" aria-hidden="true">i</span>
+              <div><strong>Ready to build</strong><p>Add actions in execution order.</p></div>
+            </div>
             <div class="sequence-form-actions span-2">
               <button id="sequence-edit-cancel" class="button secondary" type="button" hidden>Cancel edit</button>
               <button id="sequence-submit" class="button primary form-submit" type="submit">Create sequence</button>
             </div>
           </form>
-          <div id="sequences-list" class="resource-list" aria-live="polite"></div>
+        </section>
+
+        <section class="tab-panel" id="panel-vision" data-mode="s2" role="tabpanel" aria-labelledby="tab-vision" hidden>
+          <div class="section-heading vision-heading">
+            <div>
+              <h2>RGB-D perception</h2>
+              <p>OpenCV segmentation and 3D deprojection</p>
+            </div>
+            <span id="vision-status" class="vision-status waiting"><span class="status-dot paused" aria-hidden="true"></span> Waiting</span>
+          </div>
+
+          <div class="vision-flow" aria-label="Perception coordinate chain">
+            <span>Pixel</span><span aria-hidden="true">→</span><span>Camera 3D</span><span aria-hidden="true">→</span><span>Robot base</span>
+          </div>
+
+          <div class="vision-metrics" aria-live="polite">
+            <section class="metric-block">
+              <h3>Image point</h3>
+              <dl>
+                <div><dt>u</dt><dd id="vision-pixel-u">--</dd></div>
+                <div><dt>v</dt><dd id="vision-pixel-v">--</dd></div>
+                <div><dt>Depth</dt><dd id="vision-depth">-- m</dd></div>
+              </dl>
+            </section>
+            <section class="metric-block">
+              <h3>Camera frame</h3>
+              <dl>
+                <div><dt>X</dt><dd id="vision-camera-x">-- m</dd></div>
+                <div><dt>Y</dt><dd id="vision-camera-y">-- m</dd></div>
+                <div><dt>Z</dt><dd id="vision-camera-z">-- m</dd></div>
+              </dl>
+            </section>
+            <section class="metric-block">
+              <h3>Robot-base frame</h3>
+              <dl>
+                <div><dt>X</dt><dd id="vision-base-x">-- m</dd></div>
+                <div><dt>Y</dt><dd id="vision-base-y">-- m</dd></div>
+                <div><dt>Z</dt><dd id="vision-base-z">-- m</dd></div>
+              </dl>
+            </section>
+          </div>
+
+          <details class="vision-details">
+            <summary>Camera model</summary>
+            <div class="camera-model-grid">
+              <span>fx <strong id="vision-fx">--</strong></span>
+              <span>fy <strong id="vision-fy">--</strong></span>
+              <span>cx <strong id="vision-cx">--</strong></span>
+              <span>cy <strong id="vision-cy">--</strong></span>
+            </div>
+          </details>
+
+          <form id="vision-form" class="vision-form">
+            <fieldset>
+              <legend>HSV segmentation</legend>
+              <label>H min<input name="h_min" type="number" min="0" max="179" step="1" required></label>
+              <label>H max<input name="h_max" type="number" min="0" max="179" step="1" required></label>
+              <label>S min<input name="s_min" type="number" min="0" max="255" step="1" required></label>
+              <label>V min<input name="v_min" type="number" min="0" max="255" step="1" required></label>
+              <label>Min area<input name="min_area" type="number" min="1" max="100000" step="10" required></label>
+            </fieldset>
+            <div class="vision-form-actions">
+              <button id="vision-reset" class="button secondary" type="button">Restore defaults</button>
+              <button class="button primary" type="submit">Apply thresholds</button>
+            </div>
+          </form>
         </section>
 
         <section class="tab-panel" id="panel-object" role="tabpanel" aria-labelledby="tab-object" hidden>

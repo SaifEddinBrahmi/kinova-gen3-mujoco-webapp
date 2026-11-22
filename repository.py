@@ -162,9 +162,31 @@ class Repository:
         value["name"] = value["name"].strip()
         if kind == "actions":
             action_type = value.get("type")
-            if action_type not in ("joint", "cartesian", "gripper"):
-                raise RepositoryError("action type must be joint, cartesian or gripper")
-            if action_type != "gripper":
+            if action_type not in ("joint", "cartesian", "gripper", "pick_place"):
+                raise RepositoryError("action type must be joint, cartesian, gripper or pick_place")
+            if action_type == "pick_place":
+                for key in ("pregrasp_position", "grasp_position"):
+                    if not _number_list(value.get(key), 3):
+                        raise RepositoryError(f"{key} must contain three finite numbers")
+                    value[key] = [float(v) for v in value[key]]
+                for key in ("pregrasp_quaternion", "grasp_quaternion"):
+                    if key in value:
+                        if not _number_list(value[key], 4):
+                            raise RepositoryError(f"{key} must contain four finite numbers")
+                        value[key] = [float(v) for v in value[key]]
+                offset = value.get("destination_offset", [0.0, 0.15, 0.0])
+                if not _number_list(offset, 3):
+                    raise RepositoryError("destination_offset must contain three finite numbers")
+                value["destination_offset"] = [float(v) for v in offset]
+                for key in ("open", "close"):
+                    if key in value:
+                        try:
+                            value[key] = float(value[key])
+                        except (TypeError, ValueError) as exc:
+                            raise RepositoryError(f"{key} must be between 0 and 1") from exc
+                        if not 0.0 <= value[key] <= 1.0:
+                            raise RepositoryError(f"{key} must be between 0 and 1")
+            elif action_type != "gripper":
                 key, length = ("joints", 7) if action_type == "joint" else ("position", 3)
                 if not _number_list(value.get(key), length):
                     raise RepositoryError(f"{key} must contain {length} finite numbers")

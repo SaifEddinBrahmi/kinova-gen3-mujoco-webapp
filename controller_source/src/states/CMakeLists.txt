@@ -1,0 +1,41 @@
+add_fsm_state_simple(MyFirstFSMController_Initial)
+add_fsm_state_simple(MyFirstFSMController_Move)
+add_fsm_state_simple(MyFirstFSMController_ReturnHome)
+add_fsm_state_simple(MyFirstFSMController_GoToCartesian)
+add_fsm_state_simple(MyFirstFSMController_JointJog)
+add_fsm_state_simple(MyFirstFSMController_GraspSequence6D)
+add_fsm_state_simple(MyFirstFSMController_TPPickPlace6D)
+add_fsm_state_simple(MyFirstFSMController_CoManipulationAdmittance)
+add_fsm_state_simple(MyFirstFSMController_HandEyeCalibration)
+
+find_package(geometry_msgs REQUIRED)
+find_package(kinova_handeye_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+target_link_libraries(MyFirstFSMController_Move PUBLIC
+  mc_rtc::mc_rtc_ros
+  std_msgs::std_msgs__rosidl_generator_cpp)
+target_link_libraries(MyFirstFSMController_GoToCartesian PUBLIC
+  mc_rtc::mc_rtc_ros
+  geometry_msgs::geometry_msgs__rosidl_generator_cpp
+  std_msgs::std_msgs__rosidl_generator_cpp)
+target_link_libraries(MyFirstFSMController_JointJog PUBLIC
+  mc_rtc::mc_rtc_ros
+  std_msgs::std_msgs__rosidl_generator_cpp)
+target_link_libraries(MyFirstFSMController_GraspSequence6D PUBLIC
+  mc_rtc::mc_rtc_ros
+  geometry_msgs::geometry_msgs__rosidl_generator_cpp
+  std_msgs::std_msgs__rosidl_generator_cpp)
+target_link_libraries(MyFirstFSMController_TPPickPlace6D PUBLIC
+  mc_rtc::mc_rtc_ros
+  geometry_msgs::geometry_msgs__rosidl_generator_cpp
+  std_msgs::std_msgs__rosidl_generator_cpp)
+target_link_libraries(MyFirstFSMController_CoManipulationAdmittance PUBLIC
+  mc_rtc::mc_rtc_ros
+  std_msgs::std_msgs__rosidl_generator_cpp)
+target_link_libraries(MyFirstFSMController_HandEyeCalibration PUBLIC
+  mc_rtc::mc_rtc_ros
+  kinova_handeye_msgs::kinova_handeye_msgs__rosidl_typesupport_cpp
+  geometry_msgs::geometry_msgs__rosidl_generator_cpp
+  std_msgs::std_msgs__rosidl_generator_cpp)
+
+add_fsm_data_directory(data)

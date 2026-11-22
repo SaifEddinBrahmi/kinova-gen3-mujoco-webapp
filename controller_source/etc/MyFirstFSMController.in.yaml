@@ -1,0 +1,365 @@
+---
+# If true, the FSM transitions are managed by an external tool
+Managed: false
+# If true and the FSM is self-managed, transitions should be triggered
+StepByStep: false
+# Change idle behaviour, if true the state is kept until transition,
+# otherwise the FSM holds the last state until transition
+IdleKeepState: false
+# Where to look for state libraries
+StatesLibraries:
+- "@MC_STATES_DEFAULT_RUNTIME_INSTALL_PREFIX@"
+- "@MC_STATES_RUNTIME_INSTALL_PREFIX@"
+# Where to look for state files
+StatesFiles:
+- "@MC_STATES_DEFAULT_RUNTIME_INSTALL_PREFIX@/data"
+- "@MC_STATES_RUNTIME_INSTALL_PREFIX@/data"
+# If true, state factory will be more verbose
+VerboseStateFactory: false
+# General constraints, always on
+constraints:
+- type: dynamics
+  damper: [0.1, 0.01, 0.5]
+# No hardware observer pipeline is used in the simulation. MuJoCo already
+# supplies the simulated joint state to mc_rtc; the physical Encoder observer
+# is intentionally kept out of this private simulation controller profile.
+# Collision constraint
+collisions:
+- type: collision
+  useMinimal: true
+# Initial set of contacts
+contacts: []
+
+# Additional state configuration
+states:
+  Initial:
+    base: MyFirstFSMController_Initial
+    tp_mode_topic: /tp_pick_place/select_mode
+    home_topic: /go_home
+    hold_stiffness: 5.0
+    hold_weight: 100.0
+  Move:
+    base: MyFirstFSMController_Move
+    posture_stiffness: 3.0
+    posture_weight: 100.0
+  ReturnHome:
+    base: MyFirstFSMController_ReturnHome
+    posture_stiffness: 2.0
+    posture_weight: 100.0
+  GoToCartesian:
+    base: MyFirstFSMController_GoToCartesian
+    body: end_effector_link
+    ee_stiffness: 5.0
+    ee_weight: 100.0
+    posture_stiffness: 5.0
+    posture_weight: 100.0
+    max_target_step_m: 0.0001
+    position_threshold_m: 0.002
+    stop_topic: /stop_motion
+  JointJog:
+    base: MyFirstFSMController_JointJog
+    target_topic: /kinova_webapp/joint_targets
+    go_home_topic: /go_home
+    stop_topic: /stop_motion
+    posture_stiffness: 5.0
+    posture_weight: 100.0
+  GraspSequence6D:
+    base: MyFirstFSMController_GraspSequence6D
+    body: end_effector_link
+    auto_start: false
+    # Keep false for the validated FP-only baseline. Enable only when the
+    # RTMPose + AnyGrasp task is running and its heartbeat has been verified.
+    require_motion_allowed: false
+    motion_allowed_topic: /grasp_safety/motion_allowed
+    motion_allowed_timeout_s: 0.5
+    # Publishing a valid target moves to pregrasp. The start topic then runs
+    # final approach, settling, dynamic-width closing, and vertical lift.
+    require_close_confirmation: false
+    # Do not pre-close based on object width. Keep the gripper fully open until
+    # the final grasp pose has been reached and held.
+    fully_open_before_approach: true
+    # Require the perception supervisor's width-based final close target.
+    # It requests an aperture of detected grasp width minus 10 mm.
+    close_command_topic: /grasp_sequence/close_command
+    require_dynamic_close_command: true
+    close_topic: /grasp_sequence/close
+    # After lift, transition directly into the post-grasp admittance state.
+    # Disable this if you want the robot to hold and wait for
+    # /co_manipulation/start instead.
+    auto_start_co_manipulation_after_lift: true
+    payload_topic: /grasp_sequence/payload
+    payload_force_sensor: EEForceSensor
+    payload_required_for_native_admittance: true
+    post_lift_stable_hold_s: 0.75
+    post_lift_max_joint_speed_rad_s: 0.02
+    post_lift_max_translation_variation_m: 0.001
+    post_lift_max_orientation_variation_rad: 0.01
+    ee_stiffness: 5.0
+    ee_weight: 100.0
+    posture_stiffness: 5.0
+    posture_weight: 100.0
+    pregrasp_step_m: 0.0001
+    approach_step_m: 0.00005
+    lift_step_m: 0.00008
+    max_orientation_step_rad: 0.002
+    position_threshold_m: 0.005
+    orientation_threshold_rad: 0.05
+    open_hold_s: 0.5
+    pregrasp_hold_s: 0.5
+    grasp_settle_s: 1.0
+    close_hold_s: 3.0
+    phase_timeout_s: 60.0
+    # Used only if require_dynamic_close_command is disabled.
+    close_command: 1.0
+    lift_vector: [0.0, 0.0, 0.10]
+    # Grasp pose is the Robotiq TCP/contact frame:
+    #   x = approach direction, y = closing direction.
+    # Temporary measured/model-derived TCP: the finger-pad contact center is
+    # approximately 144 mm in front of end_effector_link.
+    grasp_to_ee_xyz: [-0.144, 0.0, 0.0]
+    grasp_to_ee_rpy: [1.5708, 0.0, 1.5708]
+    co_manipulation_start_topic: /co_manipulation/start
+  TPPickPlace6D:
+    base: MyFirstFSMController_TPPickPlace6D
+    body: end_effector_link
+    target_frame: control/kinova_with_gripper/base_link
+    pregrasp_topic: /tp_pick_place/candidate/pregrasp_pose
+    grasp_topic: /tp_pick_place/candidate/grasp_pose
+    open_topic: /tp_pick_place/candidate/open
+    close_topic: /tp_pick_place/candidate/close_command
+    destination_topic: /tp_pick_place/destination_offset
+    preview_topic: /tp_pick_place/preview
+    start_topic: /tp_pick_place/start
+    cancel_topic: /tp_pick_place/cancel
+    home_topic: /tp_pick_place/home
+    status_topic: /tp_pick_place/controller_status
+    done_topic: /tp_pick_place/done
+    ee_stiffness: 5.0
+    ee_weight: 100.0
+    posture_stiffness: 5.0
+    posture_weight: 100.0
+    move_step_m: 0.00010
+    approach_step_m: 0.00005
+    max_orientation_step_rad: 0.002
+    position_threshold_m: 0.005
+    orientation_threshold_rad: 0.05
+    complete_hold_s: 1.0
+    lift_vector: [0.0, 0.0, 0.10]
+    workspace_min: [-0.65, -0.55, 0.05]
+    workspace_max: [0.65, 0.55, 1.05]
+    grasp_to_ee_xyz: [-0.144, 0.0, 0.0]
+    grasp_to_ee_rpy: [1.5708, 0.0, 1.5708]
+  CoManipulationAdmittance:
+    base: MyFirstFSMController_CoManipulationAdmittance
+    admittance_backend: native_kortex
+    # Preserve Kinova's original Cartesian-admittance constraints for the
+    # post-grasp hand-guiding phase, as in the standalone validated profile.
+    enforce_supervisor_motion_limits: false
+    enabled: true
+    observation_only: false
+    auto_start: true
+    require_payload_configuration: true
+    payload_timeout_s: 5.0
+    required_fresh_feedback_packets: 2
+    payload_released_topic: /co_manipulation/payload_released
+    body: end_effector_link
+    force_sensor: EEForceSensor
+    # Kortex reports the external wrench at its 120 mm firmware tool frame.
+    # This remains distinct from the 144 mm grasp/contact TCP above.
+    wrench_frame: sensor
+    force_axis_sign: [1.0, 1.0, 1.0]
+    frame_mapping_confirmed: true
+    enable_z_admittance: true
+    ee_stiffness: 5.0
+    ee_weight: 100.0
+    # The arm joints are released from the posture task while these two
+    # Robotiq joints remain selected to preserve the closed grasp.
+    posture_stiffness: 5.0
+    posture_weight: 100.0
+    left_knuckle_joint: robotiq_85_left_knuckle_joint
+    right_knuckle_joint: robotiq_85_right_knuckle_joint
+    tare_duration_s: 2.0
+    tare_timeout_s: 10.0
+    tare_force_std_max_n: 1.0
+    # The synchronous high-level Kortex path provides about 13.6 fresh
+    # observations/s on this setup. Twenty samples preserve the full 2 s tare.
+    tare_min_samples: 20
+    deadband_n: 2.0
+    velocity_gain_m_s_per_n: 0.004
+    filter_cutoff_hz: 5.0
+    max_speed_m_s: 0.03
+    max_acceleration_m_s2: 0.10
+    max_displacement_m: 0.15
+    max_z_speed_m_s: 0.01
+    max_z_acceleration_m_s2: 0.05
+    max_z_displacement_m: 0.05
+    max_orientation_drift_rad: 0.035
+    force_limit_n: 20.0
+    torque_limit_nm: 2.0
+    # Allow mode-switch startup separately from steady-state packet freshness.
+    first_wrench_timeout_s: 2.0
+    wrench_timeout_s: 0.25
+    handoff_timeout_s: 5.0
+    low_level_sync_tolerance_rad: 0.01
+    require_motion_allowed: true
+    motion_allowed_topic: /grasp_safety/motion_allowed
+    motion_allowed_timeout_s: 0.5
+    # Native activation is event-driven by post-lift stability, payload
+    # read-back, and fresh high-level feedback; no wall-clock delay is used.
+    start_handoff_delay_s: 0.0
+    start_topic: /co_manipulation/start
+    stop_topic: /co_manipulation/stop
+    reset_topic: /co_manipulation/reset
+    status_topic: /co_manipulation/status
+    go_home_topic: /go_home
+  CoManipulationAdmittanceTest:
+    base: MyFirstFSMController_CoManipulationAdmittance
+    # Optional firmware-owned 6D hand-guiding method. Change this back to
+    # custom_twist to resume the supervised mc_rtc XYZ implementation.
+    admittance_backend: native_kortex
+    # Preserve the original Gen3 Cartesian-admittance constraints. Kortex
+    # enforces its hard limits (0.5 m/s, 50 deg/s, 40 N, and 15 Nm); do not
+    # layer the former custom-controller limits on top of native hand guiding.
+    enforce_supervisor_motion_limits: false
+    # The native method is activated only after high-level handoff, tare, and
+    # the explicit Start command. Stop/fault/watchdog always disable it first.
+    enabled: true
+    observation_only: false
+    auto_start: false
+    # Standalone commissioning has no grasped object. The complete post-grasp
+    # state above requires and configures the synchronized object payload.
+    require_payload_configuration: false
+    payload_timeout_s: 5.0
+    required_fresh_feedback_packets: 2
+    payload_released_topic: /co_manipulation/payload_released
+    body: end_effector_link
+    force_sensor: EEForceSensor
+    # Verify all three raw force axes at two wrist orientations before changing
+    # observation_only to false and confirming this gate.
+    wrench_frame: sensor
+    force_axis_sign: [1.0, 1.0, 1.0]
+    frame_mapping_confirmed: true
+    enable_z_admittance: true
+    ee_stiffness: 5.0
+    ee_weight: 100.0
+    posture_stiffness: 5.0
+    posture_weight: 100.0
+    left_knuckle_joint: robotiq_85_left_knuckle_joint
+    right_knuckle_joint: robotiq_85_right_knuckle_joint
+    tare_duration_s: 2.0
+    tare_timeout_s: 10.0
+    tare_force_std_max_n: 1.0
+    # Measured high-level observation rate is about 13.6 Hz on this setup.
+    tare_min_samples: 20
+    deadband_n: 2.0
+    velocity_gain_m_s_per_n: 0.004
+    filter_cutoff_hz: 5.0
+    # The entries below are retained for a future switch back to custom_twist.
+    # They neither tune nor stop native Kortex hand guiding. Driver-mode,
+    # heartbeat, wrench-freshness, API-fault, Stop, and handback checks remain.
+    max_speed_m_s: 0.030
+    max_acceleration_m_s2: 0.10
+    max_displacement_m: 0.005
+    max_z_speed_m_s: 0.030
+    max_z_acceleration_m_s2: 0.10
+    max_z_displacement_m: 0.003
+    max_orientation_drift_rad: 0.035
+    force_limit_n: 10.0
+    torque_limit_nm: 1.5
+    # Allow mode-switch startup separately from steady-state packet freshness.
+    first_wrench_timeout_s: 2.0
+    wrench_timeout_s: 0.25
+    handoff_timeout_s: 5.0
+    low_level_sync_tolerance_rad: 0.01
+    require_motion_allowed: true
+    motion_allowed_topic: /grasp_safety/motion_allowed
+    motion_allowed_timeout_s: 0.5
+    start_handoff_delay_s: 0.0
+    start_topic: /co_manipulation/start
+    stop_topic: /co_manipulation/stop
+    reset_topic: /co_manipulation/reset
+    status_topic: /co_manipulation/status
+    go_home_topic: /go_home
+  HandEyeCalibration:
+    base: MyFirstFSMController_HandEyeCalibration
+    body: end_effector_link
+    mode: auto
+    motion_status_topic: /handeye_calibration/motion_status
+    sample_result_topic: /handeye_calibration/sample_result
+    supervisor_status_topic: /handeye_calibration/supervisor_status
+    pose_bank_path: /home/saif/devel/calibration/charuco/results/kinova_handeye_pose_bank.yaml
+    samples_path: /home/saif/devel/calibration/charuco/results/runs/latest/samples.json
+    ee_stiffness: 8.0
+    ee_weight: 100.0
+    posture_stiffness: 4.0
+    posture_weight: 100.0
+    max_translation_speed_m_s: 0.015
+    max_orientation_speed_rad_s: 0.12
+    position_threshold_m: 0.005
+    orientation_threshold_rad: 0.034906585
+    # Return-home completion is stricter and also checks every saved arm joint.
+    home_position_threshold_m: 0.002
+    home_orientation_threshold_rad: 0.01
+    home_joint_threshold_rad: 0.005
+    stability_position_m: 0.0005
+    stability_orientation_rad: 0.003490659
+    # A pose is not stable while any measured arm joint exceeds this speed.
+    stability_joint_velocity_rad_s: 0.01
+    stable_hold_s: 1.0
+    # Do not wait forever at a pose that cannot become stable or observable.
+    # The operator can then use Skip Pose / Return Home and continue the run.
+    stability_timeout_s: 15.0
+    supervisor_max_age_s: 0.75
+    min_samples: 15
+    target_samples: 20
+    # Fail-safe default: first run is motion-only. Sample collection must be
+    # selected explicitly in PREFLIGHT on the second run.
+    dry_run: true
+    # Conservative routing: return through the known safe home pose after
+    # every completed or skipped pose. Finish and Abort also return home.
+    return_home_between_poses: true
+    phase_timeout_s: 90.0
+    sample_timeout_s: 15.0
+    replay_home_tolerance_rad: 0.05
+    # The board box is rigidly grasped. Automatic motion stays blocked until
+    # this is confirmed in the mc_rtc RViz panel for the real hardware mount.
+    board_mount_confirmed: false
+    # ChArUco plane center: 210 mm along the end-effector +Z axis.
+    # This is the zero-thickness printed face, not the backing-box center.
+    board_mount_translation: [0.0, 0.0, 0.21]
+    board_mount_rpy: [0.0, 0.0, 0.0]
+    # Physical backing volume. It extends from the ChArUco plane toward the
+    # end effector along the board's local -Z direction.
+    board_box_size: [0.245, 0.175, 0.05]
+    # Conservative board-corner limits in the robot base/world coordinates.
+    workspace_min: [-0.80, -0.80, 0.05]
+    workspace_max: [0.80, 0.80, 1.20]
+    safety_margin_m: 0.03
+    safety_path_samples: 40
+    # Every candidate starts from home and remains within these conservative
+    # limits. The built-in route uses at most 10 mm and 20 degrees.
+    max_candidate_translation_step_m: 0.015
+    max_candidate_orientation_step_rad: 0.436332313
+
+# Transitions map
+transitions:
+- [Initial, GO_HOME, ReturnHome, Auto]
+- [Initial, GO, Move, Strict]
+- [Initial, GO_CARTESIAN, GoToCartesian, Auto]
+- [Initial, GO_JOINT_JOG, JointJog, Auto]
+- [Initial, GO_GRASP_6D, GraspSequence6D, Strict]
+- [Initial, GO_TP_PICK_PLACE, TPPickPlace6D, Auto]
+- [Initial, GO_ADMITTANCE_TEST, CoManipulationAdmittanceTest, Auto]
+- [Initial, GO_HAND_EYE_CALIBRATION, HandEyeCalibration, Auto]
+- [Move, MOVED, ReturnHome, Strict]
+- [GoToCartesian, DONE, ReturnHome, Auto]
+- [JointJog, DONE, ReturnHome, Auto]
+- [GraspSequence6D, CO_MANIPULATION, CoManipulationAdmittance, Auto]
+- [GraspSequence6D, DONE, ReturnHome, Strict]
+- [TPPickPlace6D, DONE, ReturnHome, Auto]
+- [CoManipulationAdmittance, DONE, ReturnHome, Strict]
+- [CoManipulationAdmittanceTest, DONE, ReturnHome, Strict]
+- [HandEyeCalibration, DONE, ReturnHome, Auto]
+- [ReturnHome, DONE, Initial, Auto]
+# Initial state
+init: Initial

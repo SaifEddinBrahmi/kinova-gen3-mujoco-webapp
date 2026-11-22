@@ -5,12 +5,20 @@ const appState = {
   actions: [],
   sequences: [],
   zones: [],
+  perception: {},
+  mode: "s2",
+  cameraView: "workspace",
   sequenceSteps: [],
   editingActionId: null,
   editingAction: null,
   editingSequenceId: null,
   frameTimer: null,
   stateTimer: null,
+  lastSequenceNotice: null,
+  actionQuery: "",
+  actionType: "all",
+  lastBackend: null,
+  lastSequenceSignature: "",
   jointDial: { index: null, value: 0, dragging: false },
 };
 
@@ -139,8 +147,119 @@ function getTcpTarget() {
   };
 }
 
+function humanizeStatus(value) {
+  return String(value || "")
+    .replaceAll("_", " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function motionIsRunning() {
+  return Boolean(appState.robot.sequence?.running);
+}
+
+function updateMotionStatus() {
+  const sequence = appState.robot.sequence || {};
+  const controllerStatus = String(appState.robot.controller_status || "");
+  const statusbar = $("#motion-statusbar");
+  const dot = $("#motion-state-dot");
+  const cancel = $("#cancel-motion-button");
+  let title = "Ready";
+  let detail = appState.robot.backend === "mc_rtc" ? "QP controller ready" : "Waiting for a command";
+  let appearance = "ready";
+
+  if (sequence.running) {
+    title = sequence.name || "Sequence running";
+    const progress = sequence.total_steps
+      ? `Step ${Math.max(1, Number(sequence.current_step || 1))} of ${sequence.total_steps}`
+      : "Sequence in progress";
+    detail = controllerStatus && !/^(READY|DISCONNECTED)$/i.test(controllerStatus)
+      ? `${progress} · ${humanizeStatus(controllerStatus)}`
+      : progress;
+    appearance = "running";
+  } else if (sequence.status === "failed") {
+    title = "Sequence failed";
+    detail = sequence.error || "The controller rejected the command";
+    appearance = "failed";
+  } else if (sequence.status === "completed") {
+    title = "Sequence completed";
+    detail = sequence.name || "Robot is ready for the next command";
+  } else if (sequence.status === "cancelled") {
+    title = "Sequence cancelled";
+    detail = "Robot is holding its current target";
+  } else if (controllerStatus && !/^(READY|DISCONNECTED|WAITING)/i.test(controllerStatus)) {
+    title = humanizeStatus(controllerStatus);
+    detail = "mc_rtc controller active";
+    appearance = /ERROR|REJECT/i.test(controllerStatus) ? "failed" : "running";
+  }
+
+  statusbar.className = `motion-statusbar ${appearance}`;
+  dot.className = `status-dot ${appearance === "failed" ? "error" : "running"}`;
+  $("#motion-state").textContent = title;
+  $("#motion-detail").textContent = detail;
+  cancel.hidden = !sequence.running;
+}
+
+function applyMode() {
+  const mode = appState.mode === "s1" ? "s1" : "s2";
+  const visionEnabled = mode === "s2";
+  document.body.dataset.mode = mode;
+  $$('[data-mode="s2"]').forEach((element) => {
+    element.hidden = !visionEnabled;
+  });
+  const badge = $("#mode-badge");
+  if (badge) {
+    badge.textContent = visionEnabled ? "S2 · Vision" : "S1 · Motion";
+    badge.title = appState.robot.mode_description || (
+      visionEnabled
+        ? "Vision-guided manipulation mode"
+        : "Robot motion and programming mode"
+    );
+  }
+  if (!visionEnabled) {
+    if (appState.cameraView !== "workspace") setCameraView("workspace");
+    const visionTab = $("#tab-vision");
+    if (visionTab?.classList.contains("active")) {
+      const actionsTab = $("#tab-actions");
+      if (actionsTab) {
+        actionsTab.classList.add("active");
+        actionsTab.setAttribute("aria-selected", "true");
+        $("#panel-actions").hidden = false;
+      }
+      visionTab.classList.remove("active");
+      visionTab.setAttribute("aria-selected", "false");
+      $("#panel-vision").hidden = true;
+    }
+  }
+}
+
 function renderRobotState() {
-  const rawState = appState.robot.simulation_state || appState.robot.state || appState.robot.status || "Connected";
+  appState.mode = appState.robot.mode === "s1" ? "s1" : "s2";
+  applyMode();
+  const mcRtcMode = appState.robot.backend === "mc_rtc";
+  const boundary = $("#simulation-boundary");
+  if (boundary) {
+    const classroomMode = appState.mode === "s1" ? "S1 robot motion and programming" : "S2 vision-guided manipulation";
+    boundary.textContent = mcRtcMode
+      ? `mc_rtc QP mode · ${classroomMode}. This browser view mirrors the MuJoCo workcell.`
+      : `Simulation only · ${classroomMode}. This console never connects to the physical robot.`;
+  }
+  const backendBadge = $("#backend-badge");
+  if (backendBadge) backendBadge.textContent = mcRtcMode ? "mc_rtc QP" : "Kinematic";
+  const cameraError = $("#camera-error");
+  const liveFrame = $("#live-frame");
+  const mcRtcView = $("#mc-rtc-view");
+  if (mcRtcView) mcRtcView.hidden = true;
+  if (liveFrame) liveFrame.hidden = false;
+  if (cameraError) {
+    cameraError.textContent = "Workspace render unavailable";
+    cameraError.hidden = true;
+  }
+  const sequence = appState.robot.sequence || {};
+  const rawState = sequence.running
+    ? "SEQUENCE RUNNING"
+    : sequence.status === "failed"
+      ? "SEQUENCE FAILED"
+      : appState.robot.simulation_state || appState.robot.state || appState.robot.status || "Connected";
   const stateText = typeof rawState === "string" ? rawState : "Connected";
   const stateClass = /error|fault|stop/i.test(stateText) ? "stopped" : /pause|idle/i.test(stateText) ? "paused" : "running";
   $("#simulation-state").textContent = stateText;
@@ -176,6 +295,7 @@ function renderRobotState() {
     }
   });
   const gripper = appState.robot.gripper_position ?? appState.robot.gripper;
+  $("#gripper-summary").textContent = gripper == null ? "--" : formatNumber(gripper, 2);
   $("#gripper-state").textContent = gripper == null
     ? "Current --"
     : `Current ${formatNumber(gripper, 2)}${appState.robot.object_grasped ? " · Object secured" : ""}`;
@@ -201,12 +321,34 @@ function renderRobotState() {
       input.value = formatNumber(objectValues[input.dataset.objectInput], 3);
     }
   });
+  updateMotionStatus();
+  if (appState.lastBackend !== appState.robot.backend) {
+    appState.lastBackend = appState.robot.backend;
+    renderSequenceSteps();
+    renderSequences();
+  }
 }
 
 async function refreshState({ silent = true } = {}) {
   try {
     appState.robot = (await api("/api/state")) || {};
+    const sequence = appState.robot.sequence || {};
+    const sequenceSignature = JSON.stringify([
+      sequence.id, sequence.status, sequence.running, sequence.current_step, sequence.total_steps,
+    ]);
+    if (sequence.status === "running") {
+      appState.lastSequenceNotice = null;
+    } else if (sequence.status === "failed" && sequence.error
+               && appState.lastSequenceNotice !== sequence.error) {
+      appState.lastSequenceNotice = sequence.error;
+      toast(`Sequence failed: ${sequence.error}`, "error");
+    }
     renderRobotState();
+    if (sequenceSignature !== appState.lastSequenceSignature) {
+      appState.lastSequenceSignature = sequenceSignature;
+      renderActions();
+      renderSequences();
+    }
   } catch (error) {
     $("#simulation-state").textContent = "Disconnected";
     $("#state-dot").className = "status-dot error";
@@ -238,7 +380,8 @@ function buildJogControls() {
 }
 
 function setupTabs() {
-  $$(".tab").forEach((tab) => tab.addEventListener("click", () => {
+  const tabs = $$(".tab");
+  const activate = (tab) => {
     $$(".tab").forEach((item) => {
       const active = item === tab;
       item.classList.toggle("active", active);
@@ -249,7 +392,83 @@ function setupTabs() {
       panel.classList.toggle("active", active);
       panel.hidden = !active;
     });
-  }));
+  };
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => {
+      activate(tab);
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${tab.dataset.tab}`);
+    });
+    tab.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const nextIndex = event.key === "Home"
+        ? 0
+        : event.key === "End"
+        ? tabs.length - 1
+        : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+      tabs[nextIndex].focus();
+      activate(tabs[nextIndex]);
+    });
+  });
+  const requested = window.location.hash.replace(/^#/, "");
+  const initial = tabs.find((tab) => tab.dataset.tab === requested);
+  if (initial) activate(initial);
+}
+
+const cameraViews = {
+  workspace: {
+    title: "Live workspace",
+    subtitle: "MuJoCo workcell view",
+    endpoint: "/api/frame.jpg",
+    alt: "Live view of the Kinova robot workspace",
+  },
+  rgb: {
+    title: "D435 live view",
+    subtitle: "RGB perception from the calibrated eye-to-hand camera",
+    endpoint: "/api/perception/rgb.jpg",
+    alt: "RGB image from the virtual perception camera",
+  },
+  depth: {
+    title: "Sensor depth",
+    subtitle: "Metric depth rendered as a colour map",
+    endpoint: "/api/perception/depth.jpg",
+    alt: "Depth image from the virtual perception camera",
+  },
+  mask: {
+    title: "Object mask",
+    subtitle: "OpenCV HSV segmentation result",
+    endpoint: "/api/perception/mask.png",
+    alt: "Binary OpenCV segmentation mask",
+  },
+  detection: {
+    title: "Object detection",
+    subtitle: "Contour, image centre and measured depth",
+    endpoint: "/api/perception/detection.jpg",
+    alt: "Detected teaching object with its pixel centre and depth",
+  },
+};
+
+function setCameraView(view) {
+  if (!cameraViews[view]) return;
+  if (appState.mode === "s1" && view !== "workspace") view = "workspace";
+  appState.cameraView = view;
+  const details = cameraViews[view];
+  $("#camera-title").textContent = details.title;
+  $("#camera-subtitle").textContent = details.subtitle;
+  const image = $("#live-frame");
+  image.alt = details.alt;
+  $("#camera-frame").classList.toggle("sensor-view", view !== "workspace");
+  $("#camera-frame").classList.toggle("workspace-view", view === "workspace");
+  $("#camera-frame").title = view === "workspace"
+    ? "Drag to orbit, Shift-drag to pan, and use the wheel to zoom"
+    : details.subtitle;
+  $(".camera-tools").hidden = view !== "workspace";
+  $$("[data-camera-view]").forEach((button) => {
+    const active = button.dataset.cameraView === view;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  image.src = `${details.endpoint}?t=${Date.now()}`;
 }
 
 function setupCamera() {
@@ -257,10 +476,22 @@ function setupCamera() {
   const frame = $("#camera-frame");
   const error = $("#camera-error");
   const refresh = () => {
-    image.src = `/api/frame.jpg?t=${Date.now()}`;
+    image.src = `${cameraViews[appState.cameraView].endpoint}?t=${Date.now()}`;
   };
-  image.addEventListener("load", () => { error.hidden = true; });
-  image.addEventListener("error", () => { error.hidden = false; });
+  image.addEventListener("load", () => {
+    error.hidden = true;
+  });
+  image.addEventListener("error", () => {
+    error.textContent = appState.cameraView === "workspace"
+      ? "Workspace render unavailable"
+      : "Virtual sensor output unavailable";
+    error.hidden = false;
+  });
+  $$("[data-camera-view]").forEach((button) => {
+    button.addEventListener("click", () => setCameraView(button.dataset.cameraView));
+  });
+  const requestedView = new URLSearchParams(window.location.search).get("view");
+  setCameraView(cameraViews[requestedView] ? requestedView : appState.cameraView);
   appState.frameTimer = window.setInterval(refresh, 250);
 
   const zoom = async (delta = 0, reset = false, button = null) => {
@@ -283,6 +514,7 @@ function setupCamera() {
   let wheelDelta = 0;
   let wheelTimer = null;
   frame.addEventListener("wheel", (event) => {
+    if (appState.cameraView !== "workspace") return;
     event.preventDefault();
     wheelDelta += Math.sign(event.deltaY) * 0.10;
     window.clearTimeout(wheelTimer);
@@ -292,6 +524,152 @@ function setupCamera() {
       zoom(delta).catch(() => {});
     }, 60);
   }, { passive: false });
+
+  let drag = null;
+  let queuedMove = { azimuth: 0, elevation: 0, pan_x: 0, pan_y: 0 };
+  let moveSending = false;
+  let moveScheduled = false;
+
+  const flushCameraMove = async () => {
+    moveScheduled = false;
+    if (moveSending) return;
+    const payload = queuedMove;
+    queuedMove = { azimuth: 0, elevation: 0, pan_x: 0, pan_y: 0 };
+    if (Object.values(payload).every((value) => Math.abs(value) < 1e-9)) return;
+    moveSending = true;
+    try {
+      await api("/api/camera/move", { method: "POST", body: payload });
+      refresh();
+    } finally {
+      moveSending = false;
+      if (Object.values(queuedMove).some((value) => Math.abs(value) >= 1e-9)) {
+        scheduleCameraMove();
+      }
+    }
+  };
+
+  const scheduleCameraMove = () => {
+    if (moveScheduled) return;
+    moveScheduled = true;
+    window.requestAnimationFrame(flushCameraMove);
+  };
+
+  const queueCameraMove = (values) => {
+    Object.keys(queuedMove).forEach((key) => {
+      queuedMove[key] += Number(values[key] || 0);
+    });
+    scheduleCameraMove();
+  };
+
+  frame.addEventListener("pointerdown", (event) => {
+    if (appState.cameraView !== "workspace" || ![0, 2].includes(event.button)) return;
+    event.preventDefault();
+    drag = {
+      x: event.clientX,
+      y: event.clientY,
+      mode: event.shiftKey || event.button === 2 ? "pan" : "orbit",
+    };
+    frame.setPointerCapture(event.pointerId);
+    frame.classList.add("camera-dragging");
+  });
+
+  frame.addEventListener("pointermove", (event) => {
+    if (!drag || appState.cameraView !== "workspace") return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    if (drag.mode === "orbit") {
+      queueCameraMove({ azimuth: -dx * 0.35, elevation: -dy * 0.28 });
+      return;
+    }
+    const distance = Number(appState.robot.camera_distance || 1.5);
+    queueCameraMove({
+      pan_x: -dx * distance * 0.0012,
+      pan_y: dy * distance * 0.0012,
+    });
+  });
+
+  const stopCameraDrag = (event) => {
+    if (!drag) return;
+    drag = null;
+    frame.classList.remove("camera-dragging");
+    if (frame.hasPointerCapture(event.pointerId)) {
+      frame.releasePointerCapture(event.pointerId);
+    }
+  };
+  frame.addEventListener("pointerup", stopCameraDrag);
+  frame.addEventListener("pointercancel", stopCameraDrag);
+  frame.addEventListener("contextmenu", (event) => {
+    if (appState.cameraView === "workspace") event.preventDefault();
+  });
+}
+
+function renderPerception() {
+  const perception = appState.perception || {};
+  const detected = Boolean(perception.detected);
+  const ready = Boolean(perception.ready);
+  const status = $("#vision-status");
+  status.className = `vision-status ${detected ? "detected" : ready ? "missing" : "waiting"}`;
+  status.innerHTML = `<span class="status-dot ${detected ? "running" : ready ? "paused" : "error"}" aria-hidden="true"></span>${detected ? "Detected" : ready ? "Not detected" : "Unavailable"}`;
+
+  const pixel = perception.pixel || {};
+  const cameraPoint = perception.camera_point_m || [];
+  const basePoint = perception.base_point_m || [];
+  const intrinsics = perception.intrinsics || {};
+  $("#vision-pixel-u").textContent = detected ? formatNumber(pixel.u, 0) : "--";
+  $("#vision-pixel-v").textContent = detected ? formatNumber(pixel.v, 0) : "--";
+  $("#vision-depth").textContent = detected ? `${formatNumber(perception.depth_m, 3)} m` : "-- m";
+  ["x", "y", "z"].forEach((axis, index) => {
+    $(`#vision-camera-${axis}`).textContent = detected ? `${formatNumber(cameraPoint[index], 3)} m` : "-- m";
+    $(`#vision-base-${axis}`).textContent = detected ? `${formatNumber(basePoint[index], 3)} m` : "-- m";
+  });
+  ["fx", "fy", "cx", "cy"].forEach((key) => {
+    $(`#vision-${key}`).textContent = formatNumber(intrinsics[key], 1);
+  });
+
+  const form = $("#vision-form");
+  const config = perception.config || {};
+  ["h_min", "h_max", "s_min", "v_min", "min_area"].forEach((key) => {
+    const input = form.elements.namedItem(key);
+    if (input && document.activeElement !== input && config[key] != null) {
+      input.value = String(config[key]);
+    }
+  });
+}
+
+async function refreshPerception({ silent = true } = {}) {
+  try {
+    appState.perception = await api("/api/perception");
+    renderPerception();
+  } catch (error) {
+    appState.perception = { ready: false, detected: false, error: error.message };
+    renderPerception();
+    if (!silent) toast(error.message || "Unable to load perception state", "error");
+  }
+}
+
+function setupVision() {
+  $("#vision-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const button = event.submitter;
+    const data = Object.fromEntries(new FormData(event.currentTarget).entries());
+    Object.keys(data).forEach((key) => { data[key] = Number(data[key]); });
+    withBusy(button, async () => {
+      appState.perception = await api("/api/perception/config", { method: "PATCH", body: data });
+      await new Promise((resolve) => window.setTimeout(resolve, 120));
+      await refreshPerception({ silent: false });
+      setCameraView("detection");
+      toast("Segmentation thresholds applied");
+    }).catch(() => {});
+  });
+  $("#vision-reset").addEventListener("click", (event) => withBusy(event.currentTarget, async () => {
+    appState.perception = await api("/api/perception/reset", { method: "POST" });
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+    await refreshPerception({ silent: false });
+    setCameraView("detection");
+    toast("Segmentation thresholds restored");
+  }).catch(() => {}));
 }
 
 async function jogJoint(button) {
@@ -556,26 +934,39 @@ function actionLabel(action) {
 function actionTypeLabel(action) {
   if (action.type === "cartesian") return "Pose";
   if (action.type === "gripper") return "End Effector";
+  if (action.type === "pick_place") return "Pick & Place";
   return "Joint Angles";
+}
+
+function actionCompatibility(action) {
+  if (action.type === "pick_place" && appState.robot.backend !== "mc_rtc") {
+    return { valid: false, detail: "Requires mc_rtc QP mode" };
+  }
+  return { valid: true, detail: "" };
 }
 
 function actionCard(action) {
   const builtin = action.id === "__home__";
+  const motionDisabled = motionIsRunning();
+  const compatibility = actionCompatibility(action);
   const detail = builtin
     ? "Measured robot home"
     : action.type === "gripper"
     ? `Target ${formatNumber(action.gripper, 2)}`
+    : action.type === "pick_place"
+    ? `Close ${formatNumber(action.close, 2)} · Offset ${formatNumber((action.destination_offset || [0, 0, 0])[1] * 1000, 0)} mm Y`
     : action.type === "cartesian"
     ? "Cartesian target"
     : "Seven joint targets";
-  return `<article class="action-card">
-    <div class="action-card-icon" aria-hidden="true">${action.type === "cartesian" ? "XYZ" : action.type === "gripper" ? "EE" : "∠"}</div>
+  const disabled = motionDisabled || !compatibility.valid;
+  return `<article class="action-card${disabled ? " motion-disabled" : ""}" data-action-type="${escapeHtml(action.type)}">
+    <div class="action-card-icon" aria-hidden="true">${action.type === "cartesian" ? "XYZ" : action.type === "gripper" ? "EE" : action.type === "pick_place" ? "PP" : "∠"}</div>
     <div class="action-card-copy">
       <span class="action-card-type">${escapeHtml(actionTypeLabel(action))}</span>
       <strong class="action-card-name">${escapeHtml(actionLabel(action))}</strong>
-      <p class="action-card-detail">${detail}</p>
+      <p class="action-card-detail">${compatibility.valid ? detail : escapeHtml(compatibility.detail)}</p>
     </div>
-    <button class="action-card-control play" type="button" data-action-execute="${escapeHtml(action.id)}" aria-label="Execute ${escapeHtml(actionLabel(action))}" title="Execute">▶</button>
+    <button class="action-card-control play" type="button" data-action-execute="${escapeHtml(action.id)}" data-motion-command aria-label="Execute ${escapeHtml(actionLabel(action))}" title="${compatibility.valid ? "Execute" : escapeHtml(compatibility.detail)}" ${disabled ? "disabled" : ""}>▶</button>
     <button class="action-card-control" type="button" data-action-menu="${escapeHtml(action.id)}" aria-label="Options for ${escapeHtml(actionLabel(action))}" title="More options" ${builtin ? "disabled" : ""}>⋮</button>
     ${builtin ? "" : `<div class="action-card-menu" data-action-menu-panel="${escapeHtml(action.id)}" hidden><button type="button" data-action-edit="${escapeHtml(action.id)}">Edit action</button><button type="button" data-action-delete="${escapeHtml(action.id)}">Delete action</button></div>`}
   </article>`;
@@ -600,6 +991,30 @@ function actionEditorPayload() {
     payload.quaternion = eulerDegreesToQuaternion(
       value("roll"), value("pitch"), value("yaw"),
     );
+  } else if (type === "pick_place") {
+    const value = (name) => readNumber(form.elements[name].value, NaN);
+    const millimetres = (names) => names.map((name) => value(name) / 1000);
+    const orientation = eulerDegreesToQuaternion(
+      value("grasp_roll"), value("grasp_pitch"), value("grasp_yaw"),
+    );
+    const open = value("open_command");
+    const close = value("close_command");
+    if (![...millimetres(["pregrasp_x", "pregrasp_y", "pregrasp_z"]),
+      ...millimetres(["grasp_x", "grasp_y", "grasp_z"]),
+      ...millimetres(["offset_x", "offset_y", "offset_z"]), ...orientation, open, close]
+      .some((item) => !Number.isFinite(item))) {
+      throw new Error("Pick-and-place values must be finite");
+    }
+    if (open < 0 || open > 1 || close < 0 || close > 1) {
+      throw new Error("Gripper commands must be between 0 and 1");
+    }
+    payload.pregrasp_position = millimetres(["pregrasp_x", "pregrasp_y", "pregrasp_z"]);
+    payload.grasp_position = millimetres(["grasp_x", "grasp_y", "grasp_z"]);
+    payload.pregrasp_quaternion = orientation;
+    payload.grasp_quaternion = orientation;
+    payload.destination_offset = millimetres(["offset_x", "offset_y", "offset_z"]);
+    payload.open = open;
+    payload.close = close;
   } else {
     const gripper = readNumber($("#gripper-input").value, NaN);
     if (!Number.isFinite(gripper) || gripper < 0 || gripper > 1) {
@@ -612,6 +1027,9 @@ function actionEditorPayload() {
 
 async function previewActionEditor(button) {
   const action = actionEditorPayload();
+  if (action.type === "pick_place") {
+    throw new Error("Save the pick-and-place action, then run it from the Actions list");
+  }
   if (action.type === "joint") {
     await withBusy(button, () => api("/api/targets/joints", {
       method: "POST",
@@ -635,7 +1053,16 @@ async function previewActionEditor(button) {
 function renderActions() {
   const list = $("#actions-list");
   const home = { id: "__home__", name: "Home", type: "joint" };
-  list.innerHTML = [home, ...appState.actions].map(actionCard).join("");
+  const query = appState.actionQuery.trim().toLowerCase();
+  const actions = [home, ...appState.actions].filter((action) => {
+    const typeMatch = appState.actionType === "all" || action.type === appState.actionType;
+    const textMatch = !query || `${actionLabel(action)} ${actionTypeLabel(action)}`.toLowerCase().includes(query);
+    return typeMatch && textMatch;
+  });
+  $("#actions-count").textContent = String(appState.actions.length + 1);
+  list.innerHTML = actions.length
+    ? actions.map(actionCard).join("")
+    : '<div class="empty-state">No actions match this filter</div>';
   renderActionPicker();
 }
 
@@ -645,15 +1072,36 @@ function openActionEditor(type) {
   appState.editingAction = null;
   const cartesian = type === "cartesian";
   const gripperOnly = type === "gripper";
+  const pickPlace = type === "pick_place";
   form.elements.name.value = "";
   form.elements.type.value = type;
-  const title = cartesian ? "New Pose" : gripperOnly ? "New End Effector Action" : "New Joint Angles";
+  const title = cartesian
+    ? "New Pose"
+    : gripperOnly
+    ? "New End Effector Action"
+    : pickPlace
+    ? "New Pick & Place"
+    : "New Joint Angles";
   form.elements.name.placeholder = title;
+  if (pickPlace) {
+    const defaults = {
+      pregrasp_x: 650, pregrasp_y: 0, pregrasp_z: 220,
+      grasp_x: 650, grasp_y: 0, grasp_z: 72,
+      grasp_roll: 0, grasp_pitch: 0, grasp_yaw: 0,
+      offset_x: 0, offset_y: -150, offset_z: 0,
+      open_command: 0, close_command: 0.35,
+    };
+    Object.entries(defaults).forEach(([name, value]) => {
+      form.elements[name].value = String(value);
+    });
+  }
   $("#action-editor-kind").textContent = actionTypeLabel({ type });
   $("#action-editor-title").textContent = title;
   $("#action-joint-editor").hidden = type !== "joint";
   $("#action-pose-editor").hidden = !cartesian;
   $("#action-gripper-editor").hidden = !gripperOnly;
+  $("#action-pick-place-editor").hidden = !pickPlace;
+  $("#action-editor-preview").hidden = pickPlace;
   $("#actions-library").hidden = true;
   form.hidden = false;
   $("button[type='submit']", form).textContent = "Save action";
@@ -691,6 +1139,22 @@ function editAction(actionId) {
     $$('[data-axis-input]').forEach((input) => {
       input.value = formatNumber(values[input.dataset.axisInput], 1);
     });
+  } else if (action.type === "pick_place") {
+    const set = (name, value, digits = 1) => { form.elements[name].value = formatNumber(value, digits); };
+    const pregrasp = action.pregrasp_position || [0, 0, 0];
+    const grasp = action.grasp_position || [0, 0, 0];
+    const offset = action.destination_offset || [0, 0, 0];
+    const [roll, pitch, yaw] = quaternionToEulerDegrees(action.grasp_quaternion || [1, 0, 0, 0]);
+    ["x", "y", "z"].forEach((axis, index) => {
+      set(`pregrasp_${axis}`, readNumber(pregrasp[index]) * 1000);
+      set(`grasp_${axis}`, readNumber(grasp[index]) * 1000);
+      set(`offset_${axis}`, readNumber(offset[index]) * 1000);
+    });
+    set("grasp_roll", roll);
+    set("grasp_pitch", pitch);
+    set("grasp_yaw", yaw);
+    set("open_command", readNumber(action.open, 0), 2);
+    set("close_command", readNumber(action.close, 0.35), 2);
   } else {
     const target = readNumber(action.gripper, 0);
     $("#gripper-input").value = formatNumber(target, 2);
@@ -707,6 +1171,7 @@ function closeActionEditor() {
   appState.editingActionId = null;
   appState.editingAction = null;
   $("button[type='submit']", form).textContent = "Save action";
+  $("#action-editor-preview").hidden = false;
 }
 
 function setupActionEditor() {
@@ -716,6 +1181,14 @@ function setupActionEditor() {
     menu.hidden = true;
     add.setAttribute("aria-expanded", "false");
   };
+  $("#action-search").addEventListener("input", (event) => {
+    appState.actionQuery = event.target.value;
+    renderActions();
+  });
+  $("#action-type-filter").addEventListener("change", (event) => {
+    appState.actionType = event.target.value;
+    renderActions();
+  });
   add.addEventListener("click", () => {
     const opening = menu.hidden;
     menu.hidden = !opening;
@@ -762,6 +1235,17 @@ function setupActionEditor() {
       fileInput.value = "";
     }
   });
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest(".action-create")) closeMenu();
+    if (!event.target.closest(".action-card-menu") && !event.target.closest("[data-action-menu]")) {
+      $$('[data-action-menu-panel]').forEach((panel) => { panel.hidden = true; });
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    closeMenu();
+    $$('[data-action-menu-panel]').forEach((panel) => { panel.hidden = true; });
+  });
 }
 
 function renderActionPicker() {
@@ -773,10 +1257,11 @@ function renderActionPicker() {
   }
   picker.innerHTML = appState.actions.map((action) => {
     const id = String(action.id);
+    const compatibility = actionCompatibility(action);
     return `<div class="sequence-source-item">
-      <span class="sequence-source-type">${escapeHtml(actionTypeLabel(action))}</span>
+      <span class="sequence-source-type">${escapeHtml(compatibility.valid ? actionTypeLabel(action) : "QP only")}</span>
       <strong>${escapeHtml(actionLabel(action))}</strong>
-      <button class="button secondary sequence-add" type="button" data-add-sequence-action="${escapeHtml(id)}">Add</button>
+      <button class="button secondary sequence-add" type="button" data-add-sequence-action="${escapeHtml(id)}" ${compatibility.valid ? "" : "disabled"} title="${escapeHtml(compatibility.detail || "Add action")}">Add</button>
     </div>`;
   }).join("");
   renderSequenceSteps();
@@ -786,11 +1271,58 @@ function sequenceStepKey() {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+function sequenceCompatibility(steps) {
+  const actionSteps = steps.filter((step) => step.type === "action");
+  if (!actionSteps.length) {
+    return { valid: false, level: "warning", title: "No motion actions", detail: "Add at least one saved action." };
+  }
+  const actions = actionSteps.map((step) => appState.actions.find(
+    (action) => String(action.id) === String(step.action_id),
+  ));
+  if (actions.some((action) => !action)) {
+    return { valid: false, level: "error", title: "Missing action", detail: "Remove the missing step or restore its saved action." };
+  }
+  if (appState.robot.backend !== "mc_rtc") {
+    if (actions.some((action) => action.type === "pick_place")) {
+      return { valid: false, level: "error", title: "QP action in kinematic mode", detail: "Switch to mc_rtc QP mode or use joint, pose, and end-effector actions." };
+    }
+    return { valid: true, level: "ready", title: "Sequence ready", detail: `${actionSteps.length} motion action${actionSteps.length === 1 ? "" : "s"} in kinematic mode.` };
+  }
+
+  const types = actions.map((action) => action.type);
+  if (types.includes("pick_place") && types.some((type) => type !== "pick_place")) {
+    return { valid: false, level: "error", title: "QP mode conflict", detail: "Pick & Place is atomic and cannot be combined with other motion actions." };
+  }
+  const families = new Set(types
+    .filter((type) => ["joint", "cartesian", "gripper"].includes(type))
+    .map((type) => type === "joint" ? "joint" : "cartesian"));
+  if (families.size > 1) {
+    return { valid: false, level: "error", title: "QP mode conflict", detail: "Joint actions cannot be mixed with pose or end-effector actions in one sequence." };
+  }
+  const family = types.includes("pick_place")
+    ? "Atomic Pick & Place"
+    : families.has("joint") ? "Joint QP" : "Cartesian QP";
+  return { valid: true, level: "ready", title: "QP-compatible sequence", detail: `${family} · ${actionSteps.length} motion action${actionSteps.length === 1 ? "" : "s"}.` };
+}
+
+function renderSequenceCompatibility() {
+  const element = $("#sequence-compatibility");
+  if (!element) return { valid: true };
+  const result = sequenceCompatibility(appState.sequenceSteps);
+  element.className = `compatibility-status span-2 ${result.level === "ready" ? "" : result.level}`.trim();
+  $("strong", element).textContent = result.title;
+  $("p", element).textContent = result.detail;
+  $(".compatibility-icon", element).textContent = result.valid ? "✓" : result.level === "error" ? "!" : "i";
+  $("#sequence-submit").disabled = !result.valid;
+  return result;
+}
+
 function renderSequenceSteps() {
   const list = $("#sequence-step-list");
   if (!list) return;
   if (!appState.sequenceSteps.length) {
     list.innerHTML = '<div class="empty-state">Add actions or delays in execution order</div>';
+    renderSequenceCompatibility();
     return;
   }
   list.innerHTML = appState.sequenceSteps.map((step, index) => {
@@ -809,19 +1341,24 @@ function renderSequenceSteps() {
       <button class="button ghost-danger picker-order" type="button" data-remove-sequence-step="${escapeHtml(step.key)}" aria-label="Remove step">×</button>
     </div>`;
   }).join("");
+  renderSequenceCompatibility();
 }
 
 async function loadActions() {
   appState.actions = normalizeList(await api("/api/actions"), "actions");
   renderActions();
+  renderSequences();
 }
 
 function renderSequences() {
   const list = $("#sequences-list");
+  $("#sequences-count").textContent = String(appState.sequences.length);
   if (!appState.sequences.length) {
     list.innerHTML = '<div class="empty-state">No sequences created</div>';
     return;
   }
+  const activeId = String(appState.robot.sequence?.id ?? "");
+  const sequenceRunning = motionIsRunning();
   list.innerHTML = appState.sequences.map((sequence) => {
     const steps = sequence.steps || (sequence.action_ids || sequence.actions || []).map((actionId) => ({
       type: "action",
@@ -832,16 +1369,21 @@ function renderSequences() {
       .filter((step) => step.type === "delay")
       .reduce((total, step) => total + Number(step.seconds || 0), 0);
     const delaySummary = delaySeconds > 0 ? ` · ${formatNumber(delaySeconds, 1)} s delay` : "";
-    return `<article class="resource-item">
+    const compatibility = sequenceCompatibility(steps);
+    const running = sequenceRunning && String(sequence.id) === activeId;
+    const modeSummary = appState.robot.backend === "mc_rtc"
+      ? ` · ${compatibility.valid ? "QP ready" : "Needs edit"}`
+      : "";
+    return `<article class="resource-item${running ? " running" : ""}">
       <div class="resource-heading">
         <div class="resource-title">
           <strong>${escapeHtml(sequence.name || `Sequence ${sequence.id}`)}</strong>
-          <p class="resource-meta">${steps.length} step${steps.length === 1 ? "" : "s"} · ${actionCount} action${actionCount === 1 ? "" : "s"}${delaySummary}${sequence.running ? " · running" : ""}</p>
+          <p class="resource-meta">${steps.length} step${steps.length === 1 ? "" : "s"} · ${actionCount} action${actionCount === 1 ? "" : "s"}${delaySummary}${modeSummary}${running ? ' · <span class="resource-status">Running</span>' : ""}</p>
         </div>
         <div class="resource-actions">
-          <button class="button primary" type="button" data-sequence-execute="${escapeHtml(sequence.id)}">Execute</button>
+          <button class="button primary" type="button" data-sequence-execute="${escapeHtml(sequence.id)}" data-motion-command ${sequenceRunning || !compatibility.valid ? "disabled" : ""} title="${compatibility.valid ? "Execute sequence" : escapeHtml(compatibility.detail)}">Execute</button>
           <button class="button secondary" type="button" data-sequence-edit="${escapeHtml(sequence.id)}">Edit</button>
-          <button class="button secondary" type="button" data-sequence-cancel="${escapeHtml(sequence.id)}">Cancel</button>
+          ${running ? `<button class="button secondary" type="button" data-sequence-cancel="${escapeHtml(sequence.id)}">Cancel</button>` : ""}
           <button class="button ghost-danger" type="button" data-sequence-delete="${escapeHtml(sequence.id)}">Delete</button>
         </div>
       </div>
@@ -849,14 +1391,31 @@ function renderSequences() {
   }).join("");
 }
 
-function resetSequenceEditor() {
+function closeSequenceEditor() {
   const form = $("#sequence-form");
   form.reset();
   appState.sequenceSteps = [];
   appState.editingSequenceId = null;
   $("#sequence-submit").textContent = "Create sequence";
   $("#sequence-edit-cancel").hidden = true;
+  $("#sequence-editor-title").textContent = "New sequence";
+  form.hidden = true;
+  $("#sequences-library").hidden = false;
   renderActionPicker();
+}
+
+function openSequenceEditor() {
+  const form = $("#sequence-form");
+  appState.sequenceSteps = [];
+  appState.editingSequenceId = null;
+  form.reset();
+  $("#sequence-submit").textContent = "Create sequence";
+  $("#sequence-edit-cancel").hidden = true;
+  $("#sequence-editor-title").textContent = "New sequence";
+  $("#sequences-library").hidden = true;
+  form.hidden = false;
+  renderActionPicker();
+  window.setTimeout(() => form.elements.name.focus(), 0);
 }
 
 function editSequence(sequenceId) {
@@ -872,6 +1431,9 @@ function editSequence(sequenceId) {
   $("#sequence-form [name='name']").value = sequence.name || "";
   $("#sequence-submit").textContent = "Save changes";
   $("#sequence-edit-cancel").hidden = false;
+  $("#sequence-editor-title").textContent = "Edit sequence";
+  $("#sequences-library").hidden = true;
+  $("#sequence-form").hidden = false;
   renderActionPicker();
   $("#sequence-form").scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -957,8 +1519,9 @@ function setupResourceForms() {
   $("#sequence-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.currentTarget;
-    if (!appState.sequenceSteps.length) {
-      toast("Add at least one action or delay", "error");
+    const compatibility = sequenceCompatibility(appState.sequenceSteps);
+    if (!compatibility.valid) {
+      toast(compatibility.detail, "error");
       return;
     }
     const data = new FormData(form);
@@ -969,13 +1532,15 @@ function setupResourceForms() {
         method: editingId ? "PUT" : "POST",
         body: { name: data.get("name").trim(), steps },
       });
-      resetSequenceEditor();
+      closeSequenceEditor();
       await loadSequences();
       toast(editingId ? "Sequence updated" : "Sequence created");
     }).catch(() => {});
   });
 
-  $("#sequence-edit-cancel").addEventListener("click", resetSequenceEditor);
+  $("#sequence-new-button").addEventListener("click", openSequenceEditor);
+  $("#sequence-editor-back").addEventListener("click", closeSequenceEditor);
+  $("#sequence-edit-cancel").addEventListener("click", closeSequenceEditor);
 
   $("#object-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1067,6 +1632,7 @@ function setupResourceEvents() {
     }
     if (edit) editAction(edit.dataset.actionEdit);
     if (remove) withBusy(remove, async () => {
+      if (!window.confirm("Delete this action? Sequences that use it will also lose that step.")) return;
       await api(`/api/actions/${encodeURIComponent(remove.dataset.actionDelete)}`, { method: "DELETE" });
       await loadActions();
       toast("Action deleted");
@@ -1124,6 +1690,8 @@ function setupResourceEvents() {
     const remove = event.target.closest("[data-sequence-delete]");
     if (execute) withBusy(execute, async () => {
       await api(`/api/sequences/${encodeURIComponent(execute.dataset.sequenceExecute)}/execute`, { method: "POST" });
+      await refreshState({ silent: false });
+      renderSequences();
       toast("Sequence started");
     }).catch(() => {});
     if (edit) editSequence(edit.dataset.sequenceEdit);
@@ -1132,8 +1700,9 @@ function setupResourceEvents() {
       toast("Motion cancelled");
     }).catch(() => {});
     if (remove) withBusy(remove, async () => {
+      if (!window.confirm("Delete this sequence?")) return;
       if (String(appState.editingSequenceId) === String(remove.dataset.sequenceDelete)) {
-        resetSequenceEditor();
+        closeSequenceEditor();
       }
       await api(`/api/sequences/${encodeURIComponent(remove.dataset.sequenceDelete)}`, { method: "DELETE" });
       await loadSequences();
@@ -1153,6 +1722,7 @@ function setupResourceEvents() {
   $("#zones-list").addEventListener("click", (event) => {
     const remove = event.target.closest("[data-zone-delete]");
     if (remove) withBusy(remove, async () => {
+      if (!window.confirm("Delete this restricted zone?")) return;
       await api(`/api/zones/${encodeURIComponent(remove.dataset.zoneDelete)}`, { method: "DELETE" });
       await loadZones();
       toast("Zone deleted");
@@ -1162,6 +1732,8 @@ function setupResourceEvents() {
 
 function setupGlobalCommands() {
   $("#reset-button").addEventListener("click", (event) => withBusy(event.currentTarget, async () => {
+    if (motionIsRunning() && !window.confirm("A sequence is running. Cancel it and reset the simulation?")) return;
+    if (motionIsRunning()) await api("/api/cancel", { method: "POST" });
     await api("/api/reset", { method: "POST" });
     await refreshState({ silent: false });
     toast("Simulation reset");
@@ -1171,27 +1743,39 @@ function setupGlobalCommands() {
     await refreshState({ silent: false });
     toast("Stop command sent");
   }).catch(() => {}));
+  $("#cancel-motion-button").addEventListener("click", (event) => withBusy(event.currentTarget, async () => {
+    await api("/api/cancel", { method: "POST" });
+    await refreshState({ silent: false });
+    renderSequences();
+    toast("Sequence cancelled");
+  }).catch(() => {}));
 }
 
 async function initialize() {
   buildJogControls();
   setupTabs();
   setupCamera();
+  setupVision();
   setupJog();
   setupJointDial();
   setupActionEditor();
   setupResourceForms();
   setupResourceEvents();
   setupGlobalCommands();
+  applyMode();
   renderRobotState();
 
   await Promise.allSettled([
     refreshState({ silent: false }),
+    refreshPerception({ silent: false }),
     loadActions().catch((error) => { renderActions(); toast(`Actions: ${error.message}`, "error"); }),
     loadSequences().catch((error) => { renderSequences(); toast(`Sequences: ${error.message}`, "error"); }),
     loadZones().catch((error) => { renderZones(); toast(`Zones: ${error.message}`, "error"); }),
   ]);
-  appState.stateTimer = window.setInterval(() => refreshState(), 1000);
+  appState.stateTimer = window.setInterval(() => {
+    refreshState();
+    refreshPerception();
+  }, 1000);
 }
 
 document.addEventListener("DOMContentLoaded", initialize);

@@ -1,0 +1,24 @@
+---
+# Standalone MuJoCo profile for the Kinova webapp.
+# It overrides the hardware-oriented settings needed by this simulation.
+
+LoadUserConfiguration: false
+MainRobot: KinovaWithGripper
+Enabled: [MyFirstFSMController]
+Timestep: 0.001
+
+# Load the installed controller and then apply the simulation-only override in
+# config/mc_rtc_controller/etc/MyFirstFSMController.yaml.
+ControllerModulePaths:
+  - "/home/saif/devel/simulation/kinova_webapp/controller_install/lib/mc_controller"
+ClearControllerModulePath: true
+
+Log: false
+GUIServer:
+  # The webapp communicates through ROS topics. Keeping the mc_rtc GUI server
+  # off avoids an unnecessary IPC endpoint in the headless simulation launch.
+  Enable: false
+  Timestep: 0.05
+  TCP:
+    Host: "*"
+    Ports: [4242, 4343]

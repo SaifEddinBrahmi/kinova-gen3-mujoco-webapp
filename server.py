@@ -3,7 +3,11 @@
 
 JSON API (all request bodies and successful non-frame responses are JSON):
   GET  /api/state                         -> live simulator state
+  GET  /api/mode                          -> active classroom mode
   GET  /api/frame (also /api/frame.jpg)   -> image/jpeg (503 until available)
+  GET  /api/perception                    -> virtual RGB-D detection result
+  GET  /api/perception/{view}             -> rgb/depth/mask/detection image
+  PATCH /api/perception/config            -> update OpenCV HSV thresholds
   POST /api/reset | /api/stop             -> state
   POST /api/home                          -> smooth motion to configured home
   POST /api/jog {type:"joint",joint:0..6,delta:radians}
@@ -16,7 +20,8 @@ JSON API (all request bodies and successful non-frame responses are JSON):
   GET  /api/actions                       -> {items:[action]}
   POST /api/actions {name,type,...}        -> action (201). Missing pose values
        are captured from state; joint actions use joints:[7], Cartesian actions
-       use position:[3], quaternion?:[4], and gripper actions use gripper:0..1.
+       use position:[3], quaternion?:[4], gripper actions use gripper:0..1,
+       and mc_rtc pick_place actions use pregrasp_position/grasp_position.
   GET|PUT|PATCH|DELETE /api/actions/{id}   -> action
   POST /api/actions/{id}/run|execute       -> state
 
@@ -41,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import mimetypes
 import signal
 import threading
@@ -53,15 +59,18 @@ from urllib.parse import unquote, urlsplit
 
 try:  # Support both `python server.py` and package-style imports.
     from .repository import KINDS, Repository, RepositoryError
+    from .mc_rtc_backend import McRtcBackend, McRtcBridgeError
     from .simulator import MotionRejected, Simulator
 except ImportError:
     from repository import KINDS, Repository, RepositoryError
+    from mc_rtc_backend import McRtcBackend, McRtcBridgeError
     from simulator import MotionRejected, Simulator
 
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 DEFAULT_DATA = APP_DIR / "var" / "state.json"
+LOGGER = logging.getLogger("kinova_webapp.server")
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -102,14 +111,57 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self._static(path)
             parts = [part for part in path.removeprefix("/api/").split("/") if part]
             if method == "GET" and parts == ["state"]:
-                return self._json(HTTPStatus.OK, self.app.simulator.state())
+                state = self.app.simulator.state()
+                state["sequence"] = self.app.sequence_status()
+                return self._json(HTTPStatus.OK, state)
+            if method == "GET" and parts == ["mode"]:
+                state = self.app.simulator.state()
+                return self._json(
+                    HTTPStatus.OK,
+                    {
+                        "mode": state.get("mode", "s2"),
+                        "title": state.get("mode_title", ""),
+                        "description": state.get("mode_description", ""),
+                        "perception_enabled": bool(state.get("perception_enabled", True)),
+                    },
+                )
             if method == "GET" and parts in (["frame"], ["frame.jpg"]):
                 frame = self.app.simulator.frame()
                 if frame is None:
                     return self._error(HTTPStatus.SERVICE_UNAVAILABLE, "frame is not ready")
                 return self._bytes(HTTPStatus.OK, frame, "image/jpeg", "no-store")
+            if method == "GET" and parts == ["perception"]:
+                return self._json(
+                    HTTPStatus.OK, self.app.simulator.perception()
+                )
+            if method == "GET" and len(parts) == 2 and parts[0] == "perception":
+                requested = parts[1].lower()
+                view = requested.rsplit(".", 1)[0]
+                frame = self.app.simulator.sensor_frame(view)
+                if frame is None:
+                    return self._error(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        f"{view} sensor frame is not ready",
+                    )
+                content_type = "image/png" if view == "mask" else "image/jpeg"
+                return self._bytes(HTTPStatus.OK, frame, content_type, "no-store")
+            if method in ("POST", "PATCH") and parts == ["perception", "config"]:
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.set_perception_config(self._body()),
+                )
+            if method == "POST" and parts == ["perception", "reset"]:
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.reset_perception_config(),
+                )
             if method == "POST" and parts in (["reset"], ["stop"]):
-                result = self.app.simulator.reset() if parts[0] == "reset" else self.app.simulator.stop()
+                self.app.cancel_sequence()
+                if parts[0] == "reset":
+                    result = self.app.simulator.reset()
+                    self.app.reset_sequence_status()
+                else:
+                    result = self.app.simulator.stop()
                 return self._json(HTTPStatus.OK, result)
             if method == "POST" and parts == ["home"]:
                 return self._json(HTTPStatus.OK, self.app.simulator.go_home())
@@ -166,6 +218,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     self.app.simulator.zoom_camera(
                         body.get("delta", 0.0), reset=bool(body.get("reset", False))
+                    ),
+                )
+            if method == "POST" and parts == ["camera", "move"]:
+                body = self._body()
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.move_camera(
+                        azimuth=body.get("azimuth", 0.0),
+                        elevation=body.get("elevation", 0.0),
+                        pan_x=body.get("pan_x", 0.0),
+                        pan_y=body.get("pan_y", 0.0),
                     ),
                 )
             if method == "POST" and parts == ["targets", "joints"]:
@@ -314,29 +377,63 @@ class ApiHandler(BaseHTTPRequestHandler):
 class KinovaServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], repository: Repository, simulator: Simulator):
+    def __init__(self, address: tuple[str, int], repository: Repository, simulator: Any):
         self.repository = repository
         self.simulator = simulator
         self._sequence_cancel = threading.Event()
         self._sequence_thread: threading.Thread | None = None
+        self._sequence_status = "idle"
+        self._sequence_error: str | None = None
+        self._sequence_id: str | None = None
+        self._sequence_name: str | None = None
+        self._sequence_current_step = 0
+        self._sequence_total_steps = 0
         super().__init__(address, ApiHandler)
+
+    def sequence_status(self) -> dict[str, Any]:
+        thread = self._sequence_thread
+        return {
+            "running": bool(thread and thread.is_alive()),
+            "status": self._sequence_status,
+            "error": self._sequence_error,
+            "id": self._sequence_id,
+            "name": self._sequence_name,
+            "current_step": self._sequence_current_step,
+            "total_steps": self._sequence_total_steps,
+        }
 
     def start_sequence(self, sequence: dict[str, Any]) -> None:
         if self._sequence_thread and self._sequence_thread.is_alive():
             raise MotionRejected("another sequence is already running")
         self._sequence_cancel.clear()
+        self._sequence_status = "running"
+        self._sequence_error = None
+        steps = sequence.get("steps") or [
+            {"type": "action", "action_id": action_id}
+            for action_id in sequence.get("action_ids", [])
+        ]
+        self._sequence_id = str(sequence.get("id", "")) or None
+        self._sequence_name = str(sequence.get("name", "")) or None
+        self._sequence_current_step = 0
+        self._sequence_total_steps = len(steps)
 
         def run() -> None:
             try:
-                steps = sequence.get("steps") or [
-                    {"type": "action", "action_id": action_id}
-                    for action_id in sequence.get("action_ids", [])
-                ]
-                for step in steps:
+                if getattr(self.simulator, "backend_name", "kinematic") == "mc_rtc":
+                    self._sequence_current_step = 1 if steps else 0
+                    self.simulator.execute_sequence(sequence, self.repository, self._sequence_cancel)
+                    self._sequence_status = "cancelled" if self._sequence_cancel.is_set() else "completed"
+                    if self._sequence_status == "completed":
+                        self._sequence_current_step = self._sequence_total_steps
+                    return
+                for step_index, step in enumerate(steps, start=1):
+                    self._sequence_current_step = step_index
                     if self._sequence_cancel.is_set():
+                        self._sequence_status = "cancelled"
                         return
                     if step["type"] == "delay":
                         if self._sequence_cancel.wait(float(step["seconds"])):
+                            self._sequence_status = "cancelled"
                             return
                         continue
                     action = self.repository.get("actions", step["action_id"])
@@ -349,12 +446,14 @@ class KinovaServer(ThreadingHTTPServer):
                             cancel_event=self._sequence_cancel,
                         )
                         if not completed:
+                            self._sequence_status = "cancelled"
                             return
                     else:
                         self.simulator.execute_action(action)
                     deadline = time.monotonic() + float(action.get("duration", 2.0)) + 6.0
                     while time.monotonic() < deadline:
                         if self._sequence_cancel.is_set():
+                            self._sequence_status = "cancelled"
                             return
                         state = self.simulator.state()
                         joint_errors = [
@@ -369,9 +468,20 @@ class KinovaServer(ThreadingHTTPServer):
                         time.sleep(0.02)
                     else:
                         self.simulator.stop()
+                        self._sequence_status = "failed"
+                        self._sequence_error = "action did not reach its target"
                         return
-            except (KeyError, MotionRejected, ValueError):
+                self._sequence_status = "completed"
+            except (KeyError, MotionRejected, ValueError) as exc:
                 self.simulator.stop()
+                self._sequence_status = "failed"
+                self._sequence_error = str(exc)
+                LOGGER.exception("Sequence failed")
+            except Exception as exc:  # Keep background failures visible to the operator.
+                self.simulator.stop()
+                self._sequence_status = "failed"
+                self._sequence_error = str(exc)
+                LOGGER.exception("Unexpected sequence failure")
 
         self._sequence_thread = threading.Thread(
             target=run, name="kinova-sequence", daemon=True
@@ -381,15 +491,39 @@ class KinovaServer(ThreadingHTTPServer):
     def cancel_sequence(self) -> None:
         self._sequence_cancel.set()
 
+    def reset_sequence_status(self) -> None:
+        thread = self._sequence_thread
+        if thread and thread.is_alive():
+            thread.join(timeout=0.5)
+        self._sequence_status = "idle"
+        self._sequence_error = None
+        self._sequence_id = None
+        self._sequence_name = None
+        self._sequence_current_step = 0
+        self._sequence_total_steps = 0
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Kinova Gen3 simulation web app")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    parser.add_argument("--backend", choices=("kinematic", "mc_rtc"), default="kinematic")
+    parser.add_argument("--mode", choices=("s1", "s2"), default="s2")
     args = parser.parse_args()
     repository = Repository(args.data)
-    simulator = Simulator(repository)
+    try:
+        simulator = (
+            McRtcBackend(repository, mode=args.mode)
+            if args.backend == "mc_rtc"
+            else Simulator(repository, mode=args.mode)
+        )
+    except McRtcBridgeError as exc:
+        parser.error(f"cannot start mc_rtc backend: {exc}")
+    except RuntimeError as exc:
+        if args.backend != "mc_rtc":
+            raise
+        parser.error(f"cannot start mc_rtc ROS 2 node: {exc}")
     server = KinovaServer((args.host, args.port), repository, simulator)
     stopping = threading.Event()
 

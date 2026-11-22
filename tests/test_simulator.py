@@ -6,6 +6,7 @@ import numpy as np
 
 from simulation.kinova_webapp.repository import Repository
 from simulation.kinova_webapp.simulator import (
+    DEFAULT_PERCEPTION_CONFIG,
     HOME,
     MODEL_PATH,
     MotionRejected,
@@ -135,6 +136,39 @@ class SimulatorTests(unittest.TestCase):
                 self.simulator._step_kinematic_servo(0.1)
             self.assertFalse(self.simulator._object_grasped)
 
+    def test_external_qp_mirror_latches_and_releases_object(self):
+        rotation = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float)
+        quaternion = _matrix_to_quaternion(rotation)
+
+        self.simulator.set_cartesian_target([0.506, 0.0, 0.07175], quaternion)
+        with self.simulator._lock:
+            self.simulator._target = self.simulator._goal.copy()
+            self.simulator.data.qpos[self.simulator._qpos] = self.simulator._target
+            import mujoco
+
+            mujoco.mj_forward(self.simulator.model, self.simulator.data)
+        grasp_pose = self.simulator.state()
+        self.simulator.sync_from_external(
+            grasp_pose["joints"], 0.35, object_grasped=True, render=False
+        )
+        self.assertTrue(self.simulator.state()["object_grasped"])
+
+        self.simulator.set_cartesian_target([0.506, 0.0, 0.17175], quaternion)
+        with self.simulator._lock:
+            self.simulator._target = self.simulator._goal.copy()
+            self.simulator.data.qpos[self.simulator._qpos] = self.simulator._target
+            mujoco.mj_forward(self.simulator.model, self.simulator.data)
+        lift_pose = self.simulator.state()
+        self.simulator.sync_from_external(
+            lift_pose["joints"], 0.35, object_grasped=True, render=False
+        )
+        self.assertGreater(self.simulator.state()["object"]["z"], 0.15)
+
+        self.simulator.sync_from_external(
+            lift_pose["joints"], 0.0, object_grasped=False, render=False
+        )
+        self.assertFalse(self.simulator.state()["object_grasped"])
+
     def test_object_pose_can_be_changed_and_restored(self):
         state = self.simulator.set_object_pose(
             [0.60, 0.10, 0.10],
@@ -175,6 +209,86 @@ class SimulatorTests(unittest.TestCase):
         )
         with self.assertRaises(MotionRejected):
             self.simulator.zoom_camera(float("nan"))
+
+    def test_workspace_camera_can_orbit_pan_and_reset(self):
+        initial = self.simulator.state()["workspace_camera"]
+        moved = self.simulator.move_camera(
+            azimuth=12.0, elevation=5.0, pan_x=0.04, pan_y=0.03
+        )["workspace_camera"]
+        self.assertAlmostEqual(moved["azimuth"], initial["azimuth"] + 12.0)
+        self.assertAlmostEqual(moved["elevation"], initial["elevation"] + 5.0)
+        self.assertNotEqual(moved["lookat"], initial["lookat"])
+        reset = self.simulator.zoom_camera(reset=True)["workspace_camera"]
+        self.assertEqual(reset["lookat"], initial["lookat"])
+        self.assertAlmostEqual(reset["azimuth"], initial["azimuth"])
+        self.assertAlmostEqual(reset["elevation"], initial["elevation"])
+        with self.assertRaises(MotionRejected):
+            self.simulator.move_camera(azimuth=float("nan"))
+
+    def test_perception_camera_uses_active_calibration(self):
+        camera = self.simulator.state()["perception_camera"]
+        self.assertEqual(camera["model"], "Intel RealSense D435")
+        self.assertTrue(camera["calibration_loaded"])
+        np.testing.assert_allclose(
+            camera["position"],
+            [1.2151744950002032, 0.05316367233025318, 1.0346371723559613],
+        )
+
+    def test_classroom_modes_gate_vision_without_changing_motion(self):
+        initial_targets = self.simulator.state()["joint_targets"]
+        s1 = self.simulator.set_mode("s1")
+        self.assertEqual(s1["mode"], "s1")
+        self.assertFalse(s1["perception_enabled"])
+        self.assertEqual(s1["joint_targets"], initial_targets)
+        self.assertFalse(self.simulator.perception()["enabled"])
+        self.assertIsNone(self.simulator.sensor_frame("rgb"))
+        with self.assertRaises(MotionRejected):
+            self.simulator.set_perception_config({"h_min": 60})
+
+        s2 = self.simulator.set_mode("s2")
+        self.assertEqual(s2["mode"], "s2")
+        self.assertTrue(s2["perception_enabled"])
+        self.assertTrue(self.simulator.perception()["enabled"])
+
+    def test_invalid_classroom_mode_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.simulator.set_mode("camera-only")
+
+    def test_opencv_segmentation_deprojects_to_camera_and_base_frames(self):
+        rgb = np.zeros((100, 120, 3), dtype=np.uint8)
+        rgb[30:70, 50:80] = [25, 165, 145]
+        depth = np.full((100, 120), 0.8, dtype=np.float32)
+        result, mask, overlay = self.simulator._detect_object(
+            rgb,
+            depth,
+            np.zeros(3),
+            np.array([0.0, 0.0, 1.0]),
+            np.array([0.0, -1.0, 0.0]),
+            dict(DEFAULT_PERCEPTION_CONFIG),
+            90.0,
+        )
+        self.assertTrue(result["detected"])
+        self.assertAlmostEqual(result["pixel"]["u"], 64, delta=1)
+        self.assertAlmostEqual(result["pixel"]["v"], 49, delta=1)
+        self.assertAlmostEqual(result["depth_m"], 0.8, places=5)
+        np.testing.assert_allclose(
+            result["camera_point_m"], result["base_point_m"], atol=1e-9
+        )
+        self.assertGreater(np.count_nonzero(mask), 1000)
+        self.assertEqual(overlay.shape, rgb.shape)
+
+    def test_perception_threshold_configuration_is_bounded(self):
+        configured = self.simulator.set_perception_config(
+            {"h_min": 60, "h_max": 105, "min_area": 500}
+        )
+        self.assertEqual(configured["config"]["h_min"], 60)
+        self.assertEqual(configured["config"]["min_area"], 500)
+        restored = self.simulator.reset_perception_config()
+        self.assertEqual(restored["config"], DEFAULT_PERCEPTION_CONFIG)
+        with self.assertRaises(MotionRejected):
+            self.simulator.set_perception_config({"h_min": 120, "h_max": 80})
+        with self.assertRaises(MotionRejected):
+            self.simulator.set_perception_config({"s_min": 300})
 
     def test_cartesian_jog_and_quaternion_conversion(self):
         state = self.simulator.state()
