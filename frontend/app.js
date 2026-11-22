@@ -22,6 +22,13 @@ const appState = {
   lastBackend: null,
   lastSequenceSignature: "",
   jointDial: { index: null, value: 0, dragging: false },
+  visionTarget: null,
+  visionActionIds: [],
+  visionPrepared: false,
+  visionSequenceCompleted: false,
+  visionCompletedSequenceId: null,
+  visionSubmitted: false,
+  visionMessage: null,
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -244,6 +251,10 @@ function applyMode() {
     $$(".tab-panel").forEach((panel) => {
       panel.hidden = panel.id !== `panel-${activeTab.dataset.tab}`;
     });
+    $("#workspace-layout")?.classList.toggle(
+      "code-lab-active",
+      activeTab.dataset.tab === "code-lab",
+    );
   }
 }
 
@@ -330,6 +341,7 @@ function renderRobotState() {
     }
   });
   updateMotionStatus();
+  updateVisionChallengeState();
   if (appState.lastBackend !== appState.robot.backend) {
     appState.lastBackend = appState.robot.backend;
     renderSequenceSteps();
@@ -387,6 +399,89 @@ function buildJogControls() {
     </div>`).join("");
 }
 
+const LAYOUT_STORAGE_KEY = "kinova-webapp-layout";
+const PANEL_MIN_RATIO = 0.40;
+const PANEL_MAX_RATIO = 0.65;
+
+function setupWorkspaceLayout() {
+  const workspace = $("#workspace-layout");
+  const resizer = $("#workspace-resizer");
+  const reset = $("#layout-reset-button");
+  if (!workspace || !resizer) return;
+
+  let ratio = 0.58;
+  try {
+    const saved = Number(window.localStorage.getItem(LAYOUT_STORAGE_KEY));
+    if (Number.isFinite(saved)) ratio = saved;
+  } catch (_) {
+    // Layout persistence is optional when storage is unavailable.
+  }
+
+  const clamp = (value, min = PANEL_MIN_RATIO, max = PANEL_MAX_RATIO) =>
+    Math.min(max, Math.max(min, value));
+  const availableWidth = () => Math.max(
+    1,
+    workspace.clientWidth - 36 - resizer.offsetWidth,
+  );
+  const effectiveMax = () => {
+    const available = availableWidth();
+    // Keep the control panel usable on smaller desktop windows.
+    return Math.min(PANEL_MAX_RATIO, Math.max(PANEL_MIN_RATIO, (available - 440) / available));
+  };
+  const applyRatio = (value, persist = true) => {
+    ratio = clamp(value, PANEL_MIN_RATIO, effectiveMax());
+    workspace.style.setProperty("--camera-flex", `${ratio / (1 - ratio)}fr`);
+    resizer.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    if (persist) {
+      try {
+        window.localStorage.setItem(LAYOUT_STORAGE_KEY, String(ratio));
+      } catch (_) {
+        // Ignore private-mode or disabled-storage errors.
+      }
+    }
+  };
+
+  const resetLayout = () => applyRatio(0.58);
+  applyRatio(ratio, false);
+  window.addEventListener("resize", () => applyRatio(ratio, false));
+  reset?.addEventListener("click", resetLayout);
+
+  let dragging = false;
+  const updateFromPointer = (clientX) => {
+    const bounds = workspace.getBoundingClientRect();
+    const available = availableWidth();
+    const firstColumn = clientX - bounds.left - 24;
+    applyRatio(firstColumn / available);
+  };
+  resizer.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    dragging = true;
+    workspace.classList.add("is-resizing");
+    resizer.setPointerCapture(event.pointerId);
+    updateFromPointer(event.clientX);
+    event.preventDefault();
+  });
+  resizer.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    updateFromPointer(event.clientX);
+  });
+  const stopDragging = (event) => {
+    if (!dragging) return;
+    dragging = false;
+    workspace.classList.remove("is-resizing");
+    if (resizer.hasPointerCapture(event.pointerId)) resizer.releasePointerCapture(event.pointerId);
+  };
+  resizer.addEventListener("pointerup", stopDragging);
+  resizer.addEventListener("pointercancel", stopDragging);
+  resizer.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === "Home") applyRatio(PANEL_MIN_RATIO);
+    else if (event.key === "End") applyRatio(effectiveMax());
+    else applyRatio(ratio + (event.key === "ArrowRight" ? 0.02 : -0.02));
+  });
+}
+
 function setupTabs() {
   const tabs = $$(".tab");
   const activate = (tab) => {
@@ -400,6 +495,10 @@ function setupTabs() {
       panel.classList.toggle("active", active);
       panel.hidden = !active;
     });
+    $("#workspace-layout")?.classList.toggle(
+      "code-lab-active",
+      tab.dataset.tab === "code-lab",
+    );
   };
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => {
@@ -655,6 +754,240 @@ async function refreshPerception({ silent = true } = {}) {
     renderPerception();
     if (!silent) toast(error.message || "Unable to load perception state", "error");
   }
+}
+
+function setVisionChallengeMessage(title, detail, level = "") {
+  appState.visionMessage = { title, detail, level };
+  updateVisionChallengeState();
+}
+
+function visionChallengeValue(id, fallback = 0) {
+  return readNumber($(`#${id}`)?.value, fallback);
+}
+
+function visionZoneAsSphere(zone) {
+  const center = vectorFrom(zone, "center");
+  const point = [readNumber(center.x), readNumber(center.y), readNumber(center.z)];
+  if (zone.shape === "sphere") {
+    return { center: point, radius: readNumber(zone.radius), enabled: zone.enabled !== false };
+  }
+  if (zone.shape === "cylinder") {
+    return {
+      center: point,
+      radius: Math.sqrt(readNumber(zone.radius) ** 2 + (readNumber(zone.height) / 2) ** 2),
+      enabled: zone.enabled !== false,
+    };
+  }
+  const size = vectorFrom(zone, "size");
+  return {
+    center: point,
+    radius: 0.5 * Math.sqrt(
+      readNumber(size.x) ** 2 + readNumber(size.y) ** 2 + readNumber(size.z) ** 2,
+    ),
+    enabled: zone.enabled !== false,
+  };
+}
+
+function visionTargetPoints(target) {
+  return [target.grasp, target.pregrasp, target.lift, target.place, target.retreat];
+}
+
+function visionFormatPoint(point) {
+  return point.map((value) => `${(Number(value) * 1000).toFixed(0)} mm`).join(" · ");
+}
+
+function updateVisionChallengeState() {
+  const panel = $("#vision-challenge");
+  if (!panel) return;
+  const completion = window.codeLabGetCompletion?.() || {};
+  const allTasksPassed = [
+    "mask-quality",
+    "centroid",
+    "robust-depth",
+    "deproject",
+    "transform",
+    "safe-target",
+  ].every((taskId) => completion[taskId]);
+  const build = $("#vision-build-target");
+  const prepare = $("#vision-prepare-actions");
+  const submit = $("#vision-submit");
+  const status = $("#vision-challenge-status");
+  const summary = $("#vision-target-summary");
+  const sequence = appState.robot.sequence || {};
+  if (appState.visionPrepared && sequence.status === "completed" && !sequence.running) {
+    appState.visionSequenceCompleted = true;
+    appState.visionCompletedSequenceId = sequence.id || null;
+  }
+  const hasTarget = Boolean(appState.visionTarget);
+  build.disabled = !allTasksPassed;
+  prepare.disabled = !hasTarget;
+  submit.disabled = !hasTarget || !appState.visionPrepared || !appState.visionSequenceCompleted;
+
+  let message;
+  if (!allTasksPassed) {
+    message = { title: "Complete the six coding tasks first", detail: "The final challenge is ready after all six functions pass their tests.", level: "" };
+  } else if (appState.visionSubmitted && appState.visionMessage) {
+    message = appState.visionMessage;
+  } else if (!hasTarget) {
+    message = { title: "Ready for the final challenge", detail: "Pass the six Code Lab functions, then build and qualify a target.", level: "" };
+  } else if (appState.visionSequenceCompleted) {
+    message = { title: "Sequence completed", detail: "The simulated pick-and-place finished. Enter your name and submit the TP.", level: "success" };
+  } else if (!appState.visionPrepared) {
+    message = appState.visionMessage || { title: "Target accepted", detail: "Prepare the pick-and-place actions, then build and run a sequence from the Sequences tab.", level: "success" };
+  } else {
+    message = appState.visionMessage || { title: "Actions prepared", detail: "Open Sequences, add the prepared actions in order, save the sequence, and execute it.", level: "" };
+  }
+  status.className = `vision-challenge-status ${message.level || ""}`.trim();
+  status.innerHTML = `<strong>${escapeHtml(message.title)}</strong><span>${escapeHtml(message.detail)}</span>`;
+  if (hasTarget) {
+    const target = appState.visionTarget;
+    summary.hidden = false;
+    summary.innerHTML = `
+      <div><small>Camera point</small><strong>${visionFormatPoint(target.cameraPoint)}</strong></div>
+      <div><small>Robot-base grasp</small><strong>${visionFormatPoint(target.grasp)}</strong></div>
+      <div><small>Place target</small><strong>${visionFormatPoint(target.place)}</strong></div>
+      <div><small>Qualification</small><strong>${escapeHtml(target.reason || "accepted")}</strong></div>`;
+  } else {
+    summary.hidden = true;
+    summary.innerHTML = "";
+  }
+}
+
+async function buildVisionTarget(button) {
+  if (appState.mode !== "s2") throw new Error("Switch to S2 Vision mode first");
+  if (typeof window.codeLabGetStudentFunctions !== "function") {
+    throw new Error("Code Lab is not ready");
+  }
+  const functions = window.codeLabGetStudentFunctions();
+  const perception = await api("/api/perception");
+  if (!perception.detected) throw new Error("The virtual camera does not currently detect the object");
+  const intrinsics = perception.intrinsics || {};
+  const depth = functions["robust-depth"]([perception.depth_m]);
+  if (!Number.isFinite(depth) || depth <= 0) throw new Error("Your robustDepth function returned an invalid depth");
+  const cameraPoint = functions.deproject(
+    perception.pixel,
+    depth,
+    intrinsics,
+  );
+  if (!Array.isArray(cameraPoint) || cameraPoint.length !== 3 || cameraPoint.some((value) => !Number.isFinite(value))) {
+    throw new Error("Your pixelToCamera function must return three finite values");
+  }
+  const matrix = perception.camera_to_base;
+  if (!Array.isArray(matrix) || matrix.length !== 4) throw new Error("Camera calibration is unavailable");
+  const rotation = matrix.slice(0, 3).map((row) => row.slice(0, 3));
+  const translation = matrix.slice(0, 3).map((row) => row[3]);
+  const surfaceBase = functions["transform"](cameraPoint, rotation, translation);
+  if (!Array.isArray(surfaceBase) || surfaceBase.length !== 3 || surfaceBase.some((value) => !Number.isFinite(value))) {
+    throw new Error("Your cameraToBase function must return three finite values");
+  }
+  const offset = [
+    visionChallengeValue("vision-offset-x") / 1000,
+    visionChallengeValue("vision-offset-y") / 1000,
+    visionChallengeValue("vision-offset-z") / 1000,
+  ];
+  const destination = [
+    visionChallengeValue("vision-place-x") / 1000,
+    visionChallengeValue("vision-place-y") / 1000,
+    visionChallengeValue("vision-place-z") / 1000,
+  ];
+  const add = (a, b) => a.map((value, index) => value + b[index]);
+  const grasp = add(surfaceBase, offset);
+  const pregrasp = add(grasp, [0, 0, 0.12]);
+  const lift = add(grasp, [0, 0, 0.12]);
+  const place = add(grasp, destination);
+  const retreat = add(place, [0, 0, 0.12]);
+  const zones = appState.zones.filter((zone) => zone.enabled !== false).map(visionZoneAsSphere);
+  const workspace = { min: [0.3, -0.4, 0.05], max: [0.8, 0.4, 0.8] };
+  const qualifications = visionTargetPoints({ grasp, pregrasp, lift, place, retreat }).map((point) =>
+    functions["safe-target"](point, workspace, zones)
+  );
+  const failed = qualifications.find((result) => !result?.accepted);
+  if (failed) throw new Error(`Target rejected: ${failed.reason || "qualification failed"}`);
+  appState.visionTarget = {
+    cameraPoint,
+    surfaceBase,
+    grasp,
+    pregrasp,
+    lift,
+    place,
+    retreat,
+    quaternion: [0.5, 0.5, 0.5, 0.5],
+    reason: "accepted",
+    perception: { pixel: perception.pixel, depth_m: perception.depth_m },
+  };
+  appState.visionPrepared = false;
+  appState.visionSequenceCompleted = false;
+  appState.visionCompletedSequenceId = null;
+  appState.visionSubmitted = false;
+  setVisionChallengeMessage("Target accepted", "Prepare the pick-and-place actions, then create the sequence from the Sequences tab.", "success");
+  toast("Vision target qualified");
+}
+
+async function prepareVisionActions(button) {
+  if (!appState.visionTarget) throw new Error("Build and qualify a vision target first");
+  for (const action of appState.actions.filter((item) => item.vision_generated)) {
+    await api(`/api/actions/${encodeURIComponent(action.id)}`, { method: "DELETE" });
+  }
+  const target = appState.visionTarget;
+  const suffix = Date.now().toString().slice(-6);
+  const base = `Vision TP ${suffix}`;
+  const definitions = [
+    { name: `${base} - Pregrasp`, type: "cartesian", position: target.pregrasp, quaternion: target.quaternion, duration: 2.0, smooth: true },
+    { name: `${base} - Open`, type: "gripper", gripper: 0.0, duration: 0.8 },
+    { name: `${base} - Grasp`, type: "cartesian", position: target.grasp, quaternion: target.quaternion, duration: 1.5, smooth: true },
+    { name: `${base} - Close`, type: "gripper", gripper: 0.35, duration: 0.8 },
+    { name: `${base} - Lift`, type: "cartesian", position: target.lift, quaternion: target.quaternion, duration: 1.5, smooth: true },
+    { name: `${base} - Place`, type: "cartesian", position: target.place, quaternion: target.quaternion, duration: 2.0, smooth: true },
+    { name: `${base} - Release`, type: "gripper", gripper: 0.0, duration: 0.8 },
+    { name: `${base} - Retreat`, type: "cartesian", position: target.retreat, quaternion: target.quaternion, duration: 1.5, smooth: true },
+  ];
+  const created = [];
+  for (const definition of definitions) {
+    created.push(await api("/api/actions", {
+      method: "POST",
+      body: { ...definition, vision_generated: true },
+    }));
+  }
+  appState.visionActionIds = created.map((action) => action.id);
+  appState.visionPrepared = true;
+  appState.visionSequenceCompleted = false;
+  appState.visionCompletedSequenceId = null;
+  appState.visionSubmitted = false;
+  await loadActions();
+  setVisionChallengeMessage("Actions prepared", "Open Sequences, add the prepared actions in order, save the sequence, and execute it.");
+  document.querySelector("#tab-sequences")?.click();
+  toast("Eight pick-and-place actions prepared");
+}
+
+async function submitVisionTp(button) {
+  if (!appState.visionTarget || !appState.visionPrepared || !appState.visionSequenceCompleted) {
+    throw new Error("Complete the qualified pick-and-place sequence first");
+  }
+  const student = String($("#vision-student-name")?.value || "").trim();
+  if (!student) throw new Error("Enter your name before submitting");
+  const result = await api("/api/submissions", {
+    method: "POST",
+    body: {
+      student,
+      challenge: "vision-guided-pick-place",
+      completed_tasks: window.codeLabGetCompletion?.() || {},
+      target: appState.visionTarget,
+      action_ids: appState.visionActionIds,
+      sequence_id: appState.visionCompletedSequenceId,
+      sequence_completed: true,
+      backend: appState.robot.backend,
+    },
+  });
+  appState.visionSubmitted = true;
+  setVisionChallengeMessage("TP submitted successfully", result?.message || "The instructor can review the submission on the server.", "success");
+  toast("TP submitted successfully");
+}
+
+function setupCodeLabIntegration() {
+  $("#vision-build-target")?.addEventListener("click", (event) => withBusy(event.currentTarget, () => buildVisionTarget(event.currentTarget)).catch(() => {}));
+  $("#vision-prepare-actions")?.addEventListener("click", (event) => withBusy(event.currentTarget, () => prepareVisionActions(event.currentTarget)).catch(() => {}));
+  $("#vision-submit")?.addEventListener("click", (event) => withBusy(event.currentTarget, () => submitVisionTp(event.currentTarget)).catch(() => {}));
+  updateVisionChallengeState();
 }
 
 function setupVision() {
@@ -1826,10 +2159,12 @@ function setupGlobalCommands() {
 
 async function initialize() {
   buildJogControls();
+  setupWorkspaceLayout();
   setupTabs();
   setupCamera();
   setupVision();
   setupCodeLab();
+  setupCodeLabIntegration();
   setupJog();
   setupJointDial();
   setupActionEditor();

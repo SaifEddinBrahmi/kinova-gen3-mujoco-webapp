@@ -48,7 +48,7 @@
     <span id="backend-badge" class="backend-badge">Kinematic</span>
   </div>
 
-  <main class="workspace">
+  <main class="workspace" id="workspace-layout">
     <section class="camera-panel" aria-labelledby="camera-title">
       <div class="section-heading camera-heading">
         <div>
@@ -56,6 +56,7 @@
           <p id="camera-subtitle">MuJoCo workcell view</p>
         </div>
         <div class="camera-heading-actions">
+          <button id="layout-reset-button" class="camera-tool" type="button" aria-label="Reset panel layout" title="Reset panel layout">↔</button>
           <div class="camera-state"><span class="live-dot" aria-hidden="true"></span> Live</div>
           <div class="camera-tools" aria-label="Workspace camera zoom">
             <button id="zoom-out-button" class="camera-tool" type="button" aria-label="Zoom out" title="Zoom out">−</button>
@@ -85,6 +86,18 @@
         <button id="cancel-motion-button" class="button secondary" type="button" hidden>Cancel sequence</button>
       </div>
     </section>
+
+    <button
+      id="workspace-resizer"
+      class="workspace-resizer"
+      type="button"
+      role="separator"
+      aria-label="Resize live workspace and control panel"
+      aria-valuemin="40"
+      aria-valuemax="65"
+      aria-valuenow="58"
+      title="Drag to resize panels"
+    ></button>
 
     <section class="control-panel" aria-label="Robot controls">
       <nav class="tabs" role="tablist" aria-label="Control sections">
@@ -337,6 +350,49 @@
             <aside class="code-lab-task-list" id="code-lab-task-list" aria-label="Code Lab tasks"></aside>
             <section id="code-lab-editor" class="code-lab-editor" aria-live="polite"></section>
           </div>
+          <div class="code-lab-next-stage" aria-label="Next stage">
+            <span>Next stage</span>
+            <strong>After the six coding tasks</strong>
+          </div>
+          <section class="vision-challenge" id="vision-challenge" aria-labelledby="vision-challenge-title" hidden>
+            <div class="vision-challenge-heading">
+              <div>
+                <span class="action-kind">Final challenge</span>
+                <h3 id="vision-challenge-title">Vision-guided pick and place</h3>
+                <p>Use the virtual camera observation and your passed functions to compute a robot-base target. Then prepare the actions, build the sequence, run it, and submit your TP.</p>
+              </div>
+              <span class="code-lab-badge">Object only</span>
+            </div>
+            <div class="vision-challenge-grid">
+              <fieldset>
+                <legend>Teaching object grasp model</legend>
+                <label>TCP offset X (mm)<input id="vision-offset-x" type="number" step="1" value="-118"></label>
+                <label>TCP offset Y (mm)<input id="vision-offset-y" type="number" step="1" value="0"></label>
+                <label>TCP offset Z (mm)<input id="vision-offset-z" type="number" step="1" value="-68"></label>
+              </fieldset>
+              <fieldset>
+                <legend>Destination offset</legend>
+                <label>X (mm)<input id="vision-place-x" type="number" step="1" value="0"></label>
+                <label>Y (mm)<input id="vision-place-y" type="number" step="1" value="-150"></label>
+                <label>Z (mm)<input id="vision-place-z" type="number" step="1" value="0"></label>
+              </fieldset>
+              <fieldset>
+                <legend>Submission</legend>
+                <label>Student name<input id="vision-student-name" type="text" maxlength="80" placeholder="Name and group" autocomplete="name"></label>
+                <p class="parameter-note">No human-pose task is used here. Protection zones and the server motion checks remain active.</p>
+              </fieldset>
+            </div>
+            <div class="vision-challenge-actions">
+              <button id="vision-build-target" class="button primary" type="button">Build target from my functions</button>
+              <button id="vision-prepare-actions" class="button secondary" type="button" disabled>Prepare pick-and-place actions</button>
+              <button id="vision-submit" class="button success-button" type="button" disabled>Submit TP</button>
+            </div>
+            <div id="vision-challenge-status" class="vision-challenge-status" aria-live="polite">
+              <strong>Ready for the final challenge</strong>
+              <span>Pass the six functions, then build and qualify a target.</span>
+            </div>
+            <div id="vision-target-summary" class="vision-target-summary" hidden></div>
+          </section>
         </section>
 
         <section class="tab-panel" id="panel-object" role="tabpanel" aria-labelledby="tab-object" hidden>

@@ -28,7 +28,7 @@ configured deliberately.
 
 ## Submission workflow
 
-Students use the single **Submit TP** action in the browser. The current
-simulator confirms submission in the interface and keeps the local teaching
-state separate per instance. The `TP/submissions/` directory is reserved for
-the later server-side export or collection step.
+Students use **Submit TP** only after the six Code Lab tasks pass, a qualified
+vision target is built, the prepared actions are assembled into a sequence,
+and the simulated pick-and-place completes. The server writes a submission
+record to `TP/submissions/` and the interface displays a confirmation.

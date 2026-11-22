@@ -1,7 +1,9 @@
 import unittest
+import tempfile
 from types import SimpleNamespace
+from pathlib import Path
 
-from simulation.kinova_webapp.app.server import ApiHandler
+from simulation.kinova_webapp.app.server import ApiHandler, KinovaServer
 
 
 class ServerHelpersTests(unittest.TestCase):
@@ -61,6 +63,34 @@ class ServerHelpersTests(unittest.TestCase):
         self.assertEqual(zone["center"], {"x": 0.4, "y": 0.0, "z": 0.2})
         self.assertEqual(zone["radius"], 0.1)
         self.assertEqual(zone["height"], 0.3)
+
+    def test_completed_tp_submission_is_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = object.__new__(KinovaServer)
+            server.submissions_dir = Path(directory)
+            result = server.record_submission(
+                {
+                    "student": "Group 1 / Saif",
+                    "challenge": "vision-guided-pick-place",
+                    "sequence_completed": True,
+                    "completed_tasks": {"safe-target": True},
+                }
+            )
+            self.assertTrue(result["submitted"])
+            files = list(Path(directory).glob("*.json"))
+            self.assertEqual(len(files), 1)
+            self.assertIn("Group_1_Saif", files[0].name)
+
+    def test_incomplete_tp_submission_is_rejected(self):
+        server = object.__new__(KinovaServer)
+        with self.assertRaisesRegex(ValueError, "must be completed"):
+            server.record_submission(
+                {
+                    "student": "Student",
+                    "challenge": "vision-guided-pick-place",
+                    "sequence_completed": False,
+                }
+            )
 
 
 if __name__ == "__main__":

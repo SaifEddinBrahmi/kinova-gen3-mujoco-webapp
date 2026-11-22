@@ -31,6 +31,7 @@ JSON API (all request bodies and successful non-frame responses are JSON):
   GET|PUT|PATCH|DELETE /api/sequences/{id} -> sequence
   POST /api/sequences/{id}/run|execute     -> {started:id}
   POST /api/cancel                         -> cancel sequence and hold
+  POST /api/submissions                    -> save a completed TP submission
 
   GET|POST /api/zones                      -> {items:[zone]} | zone
   GET|POST|DELETE /api/zones/preview       -> temporary non-persistent zone
@@ -49,9 +50,11 @@ import argparse
 import json
 import logging
 import mimetypes
+import re
 import signal
 import threading
 import time
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -258,6 +261,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self.app.repository.clear_preview_zone()
                     return self._json(HTTPStatus.OK, {"cleared": True})
                 return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "invalid preview method")
+            if method == "POST" and parts == ["submissions"]:
+                return self._json(
+                    HTTPStatus.CREATED,
+                    self.app.record_submission(self._body()),
+                )
             if parts and parts[0] in KINDS:
                 return self._resource(method, parts)
             return self._error(HTTPStatus.NOT_FOUND, "route not found")
@@ -392,9 +400,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 class KinovaServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], repository: Repository, simulator: Any):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        repository: Repository,
+        simulator: Any,
+        submissions_dir: str | Path | None = None,
+    ):
         self.repository = repository
         self.simulator = simulator
+        self.submissions_dir = Path(submissions_dir or APP_ROOT / "TP" / "submissions")
         self._sequence_cancel = threading.Event()
         self._sequence_thread: threading.Thread | None = None
         self._sequence_status = "idle"
@@ -404,6 +419,37 @@ class KinovaServer(ThreadingHTTPServer):
         self._sequence_current_step = 0
         self._sequence_total_steps = 0
         super().__init__(address, ApiHandler)
+
+    def record_submission(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Store a small instructor-facing record after a completed TP."""
+        if not isinstance(payload, dict):
+            raise ValueError("submission must be an object")
+        student = str(payload.get("student", "")).strip()
+        if not student:
+            raise ValueError("student name is required")
+        if payload.get("challenge") != "vision-guided-pick-place":
+            raise ValueError("unsupported TP challenge")
+        if payload.get("sequence_completed") is not True:
+            raise ValueError("the pick-and-place sequence must be completed before submission")
+        safe_student = re.sub(r"[^A-Za-z0-9_-]+", "_", student).strip("_") or "student"
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        submission_id = f"{timestamp}-{uuid.uuid4().hex[:8]}"
+        record = {
+            "id": submission_id,
+            "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "student": student,
+            "challenge": payload["challenge"],
+            "completed_tasks": payload.get("completed_tasks", {}),
+            "target": payload.get("target"),
+            "action_ids": payload.get("action_ids", []),
+            "sequence_id": payload.get("sequence_id"),
+            "sequence_completed": True,
+            "backend": payload.get("backend", "kinematic"),
+        }
+        self.submissions_dir.mkdir(parents=True, exist_ok=True)
+        path = self.submissions_dir / f"{safe_student}-{submission_id}.json"
+        path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return {"submitted": True, "id": submission_id, "message": "TP submitted successfully"}
 
     def sequence_status(self) -> dict[str, Any]:
         thread = self._sequence_thread
@@ -525,6 +571,7 @@ def main() -> int:
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--backend", choices=("kinematic", "mc_rtc"), default="kinematic")
     parser.add_argument("--mode", choices=("s1", "s2"), default="s2")
+    parser.add_argument("--submissions", type=Path, default=APP_ROOT / "TP" / "submissions")
     args = parser.parse_args()
     repository = Repository(args.data)
     try:
@@ -539,7 +586,7 @@ def main() -> int:
         if args.backend != "mc_rtc":
             raise
         parser.error(f"cannot start mc_rtc ROS 2 node: {exc}")
-    server = KinovaServer((args.host, args.port), repository, simulator)
+    server = KinovaServer((args.host, args.port), repository, simulator, args.submissions)
     stopping = threading.Event()
 
     def stop_server(*_: object) -> None:
