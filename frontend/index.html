@@ -43,8 +43,7 @@
     </div>
   </header>
 
-  <div class="simulation-boundary" role="note">
-    <span id="simulation-boundary">Simulation only. This console never connects to the physical robot.</span>
+  <div class="simulation-boundary" role="status" aria-label="Simulator mode">
     <span id="mode-badge" class="mode-badge">S2 · Vision</span>
     <span id="backend-badge" class="backend-badge">Kinematic</span>
   </div>
@@ -92,6 +91,7 @@
         <button class="tab active" id="tab-actions" type="button" role="tab" aria-selected="true" aria-controls="panel-actions" data-tab="actions">Actions</button>
         <button class="tab" id="tab-sequences" type="button" role="tab" aria-selected="false" aria-controls="panel-sequences" data-tab="sequences">Sequences</button>
         <button class="tab" id="tab-vision" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-vision" data-tab="vision">Vision</button>
+        <button class="tab" id="tab-code-lab" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-code-lab" data-tab="code-lab">Code Lab</button>
         <button class="tab" id="tab-object" type="button" role="tab" aria-selected="false" aria-controls="panel-object" data-tab="object">Object</button>
         <button class="tab" id="tab-zones" type="button" role="tab" aria-selected="false" aria-controls="panel-zones" data-tab="zones">Zones</button>
       </nav>
@@ -325,6 +325,20 @@
           </form>
         </section>
 
+        <section class="tab-panel" id="panel-code-lab" data-mode="s2" role="tabpanel" aria-labelledby="tab-code-lab" hidden>
+          <div class="section-heading vision-heading">
+            <div>
+              <h2>Code Lab</h2>
+              <p>Build the perception pipeline one function at a time</p>
+            </div>
+            <span class="code-lab-badge">S2 exercise</span>
+          </div>
+          <div class="code-lab-layout">
+            <aside class="code-lab-task-list" id="code-lab-task-list" aria-label="Code Lab tasks"></aside>
+            <section id="code-lab-editor" class="code-lab-editor" aria-live="polite"></section>
+          </div>
+        </section>
+
         <section class="tab-panel" id="panel-object" role="tabpanel" aria-labelledby="tab-object" hidden>
           <div class="section-heading">
             <div><h2>Object pose</h2><p>Place and orient the teaching object in the robot-base frame</p></div>
@@ -384,7 +398,10 @@
               <legend>Sphere dimensions (m)</legend>
               <label>Radius<input name="sphere_radius" type="number" min="0.001" step="0.001" value="0.1"></label>
             </fieldset>
-            <button class="button primary form-submit" type="submit">Create zone</button>
+            <div class="zone-form-actions span-3">
+              <button id="zone-apply" class="button secondary" type="button">Apply zone</button>
+              <button id="zone-save" class="button primary" type="submit" disabled>Save zone</button>
+            </div>
           </form>
           <div id="zones-list" class="resource-list" aria-live="polite"></div>
         </section>
@@ -418,6 +435,7 @@
   </dialog>
 
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <script src="/static/code_lab.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 import unittest
 
-from simulation.kinova_webapp.mc_rtc_backend import McRtcBackend
-from simulation.kinova_webapp.simulator import MotionRejected
+from simulation.kinova_webapp.app.mc_rtc_backend import McRtcBackend
+from simulation.kinova_webapp.app.simulator import MotionRejected
 
 
 class McRtcSequenceValidationTests(unittest.TestCase):

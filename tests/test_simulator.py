@@ -4,8 +4,8 @@ from pathlib import Path
 
 import numpy as np
 
-from simulation.kinova_webapp.repository import Repository
-from simulation.kinova_webapp.simulator import (
+from simulation.kinova_webapp.app.repository import Repository
+from simulation.kinova_webapp.app.simulator import (
     DEFAULT_PERCEPTION_CONFIG,
     HOME,
     MODEL_PATH,

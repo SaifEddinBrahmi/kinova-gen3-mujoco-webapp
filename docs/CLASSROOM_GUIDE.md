@@ -1,0 +1,34 @@
+# Classroom Guide
+
+## One student instance
+
+Run the kinematic backend on the server PC:
+
+```bash
+cd /home/saif/devel
+simulation/kinova_webapp/run.sh \
+  --backend kinematic \
+  --mode s1 \
+  --host 0.0.0.0 \
+  --instance student01
+```
+
+The launcher prints the URL. The default numbered port is `8101` for
+`student01`, `8102` for `student02`, and so on. Each instance has its own state
+file under `var/instances/`.
+
+## Mode selection
+
+- `s1`: robot motion, actions, sequences, object pose, gripper, and zones.
+- `s2`: all S1 features plus the virtual camera, perception views, and Code Lab.
+
+Use the kinematic backend for parallel students. Keep mc_rtc as a single
+instructor or demonstration instance unless separate controller processes are
+configured deliberately.
+
+## Submission workflow
+
+Students use the single **Submit TP** action in the browser. The current
+simulator confirms submission in the interface and keeps the local teaching
+state separate per instance. The `TP/submissions/` directory is reserved for
+the later server-side export or collection step.

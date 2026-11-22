@@ -3,3 +3,10 @@ __pycache__/
 .venv/
 var/*.json
 var/*.tmp
+var/instances/
+controller/build/
+controller/install/
+TP/submissions/*
+!TP/submissions/.gitkeep
+**/.nvim.lua
+**/.vscode/

@@ -22,7 +22,7 @@ except ImportError:
     from repository import Repository
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 MODEL_PATH = REPO_ROOT / "src/mc_mujoco/robots/kinova_default/xml/gen3_7dof_tp_sim.xml"
 CALIBRATION_PATH = (
     REPO_ROOT / "calibration/charuco/results/kinova_realsense_eye_on_base.calib"

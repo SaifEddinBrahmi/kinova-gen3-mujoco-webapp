@@ -5,6 +5,8 @@ const appState = {
   actions: [],
   sequences: [],
   zones: [],
+  zonePreview: null,
+  zoneAppliedSignature: "",
   perception: {},
   mode: "s2",
   cameraView: "workspace",
@@ -217,18 +219,31 @@ function applyMode() {
   }
   if (!visionEnabled) {
     if (appState.cameraView !== "workspace") setCameraView("workspace");
-    const visionTab = $("#tab-vision");
-    if (visionTab?.classList.contains("active")) {
+    const s2Tab = $("#tab-vision");
+    const codeLabTab = $("#tab-code-lab");
+    if (s2Tab?.classList.contains("active") || codeLabTab?.classList.contains("active")) {
       const actionsTab = $("#tab-actions");
       if (actionsTab) {
         actionsTab.classList.add("active");
         actionsTab.setAttribute("aria-selected", "true");
         $("#panel-actions").hidden = false;
       }
-      visionTab.classList.remove("active");
-      visionTab.setAttribute("aria-selected", "false");
+      [s2Tab, codeLabTab].forEach((tab) => {
+        if (!tab) return;
+        tab.classList.remove("active");
+        tab.setAttribute("aria-selected", "false");
+      });
       $("#panel-vision").hidden = true;
+      $("#panel-code-lab").hidden = true;
     }
+  }
+  // Mode updates may touch S2 tabs, but they must never reveal every S2 panel.
+  // Keep exactly one tab panel visible after each state refresh.
+  const activeTab = $(".tab.active");
+  if (activeTab) {
+    $$(".tab-panel").forEach((panel) => {
+      panel.hidden = panel.id !== `panel-${activeTab.dataset.tab}`;
+    });
   }
 }
 
@@ -236,13 +251,6 @@ function renderRobotState() {
   appState.mode = appState.robot.mode === "s1" ? "s1" : "s2";
   applyMode();
   const mcRtcMode = appState.robot.backend === "mc_rtc";
-  const boundary = $("#simulation-boundary");
-  if (boundary) {
-    const classroomMode = appState.mode === "s1" ? "S1 robot motion and programming" : "S2 vision-guided manipulation";
-    boundary.textContent = mcRtcMode
-      ? `mc_rtc QP mode · ${classroomMode}. This browser view mirrors the MuJoCo workcell.`
-      : `Simulation only · ${classroomMode}. This console never connects to the physical robot.`;
-  }
   const backendBadge = $("#backend-badge");
   if (backendBadge) backendBadge.textContent = mcRtcMode ? "mc_rtc QP" : "Kinematic";
   const cameraError = $("#camera-error");
@@ -1463,11 +1471,14 @@ function vectorFrom(zone, name) {
 
 function renderZones() {
   const list = $("#zones-list");
-  if (!appState.zones.length) {
+  const zones = appState.zonePreview
+    ? [{ ...appState.zonePreview, preview: true }, ...appState.zones]
+    : appState.zones;
+  if (!zones.length) {
     list.innerHTML = '<div class="empty-state">No restricted zones</div>';
     return;
   }
-  list.innerHTML = appState.zones.map((zone) => {
+  list.innerHTML = zones.map((zone) => {
     const center = vectorFrom(zone, "center");
     const shape = zone.shape || "box";
     const shapeLabel = shape === "sphere" ? "Sphere" : shape === "cylinder" ? "Cylinder" : "Rectangular prism";
@@ -1480,23 +1491,31 @@ function renderZones() {
       const size = vectorFrom(zone, "size");
       dimensions = `Size ${formatNumber(size.x, 3)} × ${formatNumber(size.y, 3)} × ${formatNumber(size.z, 3)} m`;
     }
-    return `<article class="resource-item">
+    const actions = zone.preview
+      ? `<span class="resource-status preview-status">Preview</span>
+          <button class="button secondary" type="button" data-zone-save-preview>Save zone</button>
+          <button class="button ghost-danger" type="button" data-zone-clear-preview>Discard</button>`
+      : `<label class="toggle-label"><input type="checkbox" data-zone-toggle="${escapeHtml(zone.id)}" ${zone.enabled !== false ? "checked" : ""}> Enabled</label>
+          <button class="button ghost-danger" type="button" data-zone-delete="${escapeHtml(zone.id)}">Delete</button>`;
+    return `<article class="resource-item${zone.preview ? " zone-preview" : ""}">
       <div class="resource-heading">
         <div class="resource-title">
           <strong>${escapeHtml(zone.name || `Zone ${zone.id}`)}</strong>
           <p class="resource-meta">${shapeLabel} · Center ${formatNumber(center.x, 3)}, ${formatNumber(center.y, 3)}, ${formatNumber(center.z, 3)} m · ${dimensions}</p>
         </div>
-        <div class="resource-actions">
-          <label class="toggle-label"><input type="checkbox" data-zone-toggle="${escapeHtml(zone.id)}" ${zone.enabled !== false ? "checked" : ""}> Enabled</label>
-          <button class="button ghost-danger" type="button" data-zone-delete="${escapeHtml(zone.id)}">Delete</button>
-        </div>
+        <div class="resource-actions">${actions}</div>
       </div>
     </article>`;
   }).join("");
 }
 
 async function loadZones() {
-  appState.zones = normalizeList(await api("/api/zones"), "zones");
+  const [zones, preview] = await Promise.all([
+    api("/api/zones"),
+    api("/api/zones/preview"),
+  ]);
+  appState.zones = normalizeList(zones, "zones");
+  appState.zonePreview = preview || null;
   renderZones();
 }
 
@@ -1570,6 +1589,31 @@ function setupResourceForms() {
   });
 
   const zoneForm = $("#zone-form");
+  const zoneApply = $("#zone-apply");
+  const zoneSave = $("#zone-save");
+  const zonePayload = () => {
+    const data = new FormData(zoneForm);
+    const shape = data.get("shape");
+    const body = {
+      name: String(data.get("name") || "").trim(),
+      shape,
+      center: { x: readNumber(data.get("center_x")), y: readNumber(data.get("center_y")), z: readNumber(data.get("center_z")) },
+      enabled: true,
+    };
+    if (shape === "box") {
+      body.size = { x: readNumber(data.get("size_x")), y: readNumber(data.get("size_y")), z: readNumber(data.get("size_z")) };
+    } else if (shape === "cylinder") {
+      body.radius = readNumber(data.get("cylinder_radius"));
+      body.height = readNumber(data.get("cylinder_height"));
+    } else {
+      body.radius = readNumber(data.get("sphere_radius"));
+    }
+    return body;
+  };
+  const zoneSignature = () => JSON.stringify(zonePayload());
+  const markZoneDraftDirty = () => {
+    zoneSave.disabled = !appState.zonePreview || zoneSignature() !== appState.zoneAppliedSignature;
+  };
   const updateZoneDimensionFields = () => {
     const shape = $("#zone-shape").value;
     $$('[data-zone-dimensions]').forEach((group) => {
@@ -1578,37 +1622,44 @@ function setupResourceForms() {
       $$('input', group).forEach((input) => { input.disabled = !active; });
     });
   };
-  $("#zone-shape").addEventListener("change", updateZoneDimensionFields);
+  $("#zone-shape").addEventListener("change", () => {
+    updateZoneDimensionFields();
+    markZoneDraftDirty();
+  });
   updateZoneDimensionFields();
+  zoneForm.addEventListener("input", markZoneDraftDirty);
+
+  zoneApply.addEventListener("click", (event) => {
+    if (!zoneForm.reportValidity()) return;
+    withBusy(event.currentTarget, async () => {
+      const body = zonePayload();
+      appState.zonePreview = await api("/api/zones/preview", { method: "POST", body });
+      appState.zoneAppliedSignature = JSON.stringify(body);
+      zoneSave.disabled = false;
+      renderZones();
+      toast("Zone applied for preview");
+    }).catch(() => {});
+  });
 
   zoneForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    withBusy($("button[type='submit']", form), async () => {
-      const shape = data.get("shape");
-      const body = {
-        name: data.get("name").trim(),
-        shape,
-        center: { x: readNumber(data.get("center_x")), y: readNumber(data.get("center_y")), z: readNumber(data.get("center_z")) },
-        enabled: true,
-      };
-      if (shape === "box") {
-        body.size = { x: readNumber(data.get("size_x")), y: readNumber(data.get("size_y")), z: readNumber(data.get("size_z")) };
-      } else if (shape === "cylinder") {
-        body.radius = readNumber(data.get("cylinder_radius"));
-        body.height = readNumber(data.get("cylinder_height"));
-      } else {
-        body.radius = readNumber(data.get("sphere_radius"));
-      }
+    if (!appState.zonePreview || zoneSignature() !== appState.zoneAppliedSignature) {
+      toast("Apply the zone before saving it", "error");
+      return;
+    }
+    withBusy(zoneSave, async () => {
       await api("/api/zones", {
         method: "POST",
-        body,
+        body: appState.zonePreview,
       });
-      form.reset();
+      await api("/api/zones/preview", { method: "DELETE" });
+      zoneForm.reset();
       updateZoneDimensionFields();
+      appState.zonePreview = null;
+      appState.zoneAppliedSignature = "";
+      zoneSave.disabled = true;
       await loadZones();
-      toast("Restricted zone created");
+      toast("Zone saved");
     }).catch(() => {});
   });
 }
@@ -1720,6 +1771,28 @@ function setupResourceEvents() {
       .finally(() => { toggle.disabled = false; });
   });
   $("#zones-list").addEventListener("click", (event) => {
+    const savePreview = event.target.closest("[data-zone-save-preview]");
+    const clearPreview = event.target.closest("[data-zone-clear-preview]");
+    if (savePreview) withBusy(savePreview, async () => {
+      if (!appState.zonePreview) return;
+      await api("/api/zones", { method: "POST", body: appState.zonePreview });
+      await api("/api/zones/preview", { method: "DELETE" });
+      appState.zonePreview = null;
+      appState.zoneAppliedSignature = "";
+      const saveButton = $("#zone-save");
+      if (saveButton) saveButton.disabled = true;
+      await loadZones();
+      toast("Zone saved");
+    }).catch(() => {});
+    if (clearPreview) withBusy(clearPreview, async () => {
+      await api("/api/zones/preview", { method: "DELETE" });
+      appState.zonePreview = null;
+      appState.zoneAppliedSignature = "";
+      const saveButton = $("#zone-save");
+      if (saveButton) saveButton.disabled = true;
+      renderZones();
+      toast("Zone preview discarded");
+    }).catch(() => {});
     const remove = event.target.closest("[data-zone-delete]");
     if (remove) withBusy(remove, async () => {
       if (!window.confirm("Delete this restricted zone?")) return;
@@ -1756,6 +1829,7 @@ async function initialize() {
   setupTabs();
   setupCamera();
   setupVision();
+  setupCodeLab();
   setupJog();
   setupJointDial();
   setupActionEditor();

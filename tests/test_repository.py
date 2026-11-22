@@ -4,7 +4,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from simulation.kinova_webapp.repository import (
+from simulation.kinova_webapp.app.repository import (
     Repository,
     RepositoryError,
     point_in_zone,
@@ -131,6 +131,26 @@ class RepositoryTests(unittest.TestCase):
                 "zones",
                 {"name": "Bad sphere", "shape": "sphere", "center": [0, 0, 0], "radius": 0},
             )
+
+    def test_preview_zone_is_active_but_not_persisted(self):
+        preview = self.repository.set_preview_zone(
+            {
+                "name": "Draft fixture",
+                "shape": "sphere",
+                "center": {"x": 0.4, "y": 0.0, "z": 0.2},
+                "radius": 0.1,
+            }
+        )
+        self.assertEqual(preview["id"], "__preview__")
+        self.assertEqual(self.repository.get_preview_zone()["name"], "Draft fixture")
+        self.assertEqual(
+            self.repository.first_path_violation([[0.4, 0.0, 0.2]])["id"],
+            "__preview__",
+        )
+        self.assertEqual(self.repository.list("zones"), [])
+        self.repository.clear_preview_zone()
+        self.assertIsNone(self.repository.get_preview_zone())
+        self.assertIsNone(self.repository.first_path_violation([[0.4, 0.0, 0.2]]))
 
     def test_concurrent_creates_do_not_lose_data(self):
         threads = [

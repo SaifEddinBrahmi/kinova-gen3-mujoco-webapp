@@ -10,7 +10,7 @@ Timestep: 0.001
 # Load the installed controller and then apply the simulation-only override in
 # config/mc_rtc_controller/etc/MyFirstFSMController.yaml.
 ControllerModulePaths:
-  - "/home/saif/devel/simulation/kinova_webapp/controller_install/lib/mc_controller"
+  - "/home/saif/devel/simulation/kinova_webapp/controller/install/lib/mc_controller"
 ClearControllerModulePath: true
 
 Log: false

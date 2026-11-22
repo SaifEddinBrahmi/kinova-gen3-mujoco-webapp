@@ -33,6 +33,7 @@ JSON API (all request bodies and successful non-frame responses are JSON):
   POST /api/cancel                         -> cancel sequence and hold
 
   GET|POST /api/zones                      -> {items:[zone]} | zone
+  GET|POST|DELETE /api/zones/preview       -> temporary non-persistent zone
   GET|PUT|PATCH|DELETE /api/zones/{id}      -> zone
        Zone shapes are box, sphere and vertical cylinder. Box POST accepts
        {name,shape:"box",center:{x,y,z},size:{x,y,z}}. Sphere uses radius;
@@ -67,9 +68,9 @@ except ImportError:
     from simulator import MotionRejected, Simulator
 
 
-APP_DIR = Path(__file__).resolve().parent
-STATIC_DIR = APP_DIR / "static"
-DEFAULT_DATA = APP_DIR / "var" / "state.json"
+APP_ROOT = Path(__file__).resolve().parent.parent
+STATIC_DIR = APP_ROOT / "frontend"
+DEFAULT_DATA = APP_ROOT / "var" / "state.json"
 LOGGER = logging.getLogger("kinova_webapp.server")
 
 
@@ -243,6 +244,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                         body.get("position"), body.get("quaternion")
                     ),
                 )
+            # Keep the temporary zone workflow outside the generic resource
+            # matcher.  "preview" is a route, not a persisted zone id.
+            if parts == ["zones", "preview"]:
+                if method == "GET":
+                    return self._json(HTTPStatus.OK, self.app.repository.get_preview_zone())
+                if method == "POST":
+                    body = self._normalize_zone(self._body())
+                    return self._json(
+                        HTTPStatus.OK, self.app.repository.set_preview_zone(body)
+                    )
+                if method == "DELETE":
+                    self.app.repository.clear_preview_zone()
+                    return self._json(HTTPStatus.OK, {"cleared": True})
+                return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "invalid preview method")
             if parts and parts[0] in KINDS:
                 return self._resource(method, parts)
             return self._error(HTTPStatus.NOT_FOUND, "route not found")

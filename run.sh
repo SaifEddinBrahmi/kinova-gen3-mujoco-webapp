@@ -33,7 +33,7 @@ Examples:
   ./simulation/kinova_webapp/run.sh --backend mc_rtc --mode s2
 
 The mc_rtc backend starts mc_mujoco automatically. For the two-terminal
-debugging workflow, start run_mc_rtc_sim.sh separately and add
+debugging workflow, start scripts/run_mc_rtc_sim.sh separately and add
 --external-mc-rtc here.
 EOF
 }
@@ -176,7 +176,7 @@ if [[ "$MODE" != "s1" && "$MODE" != "s2" ]]; then
   exit 2
 fi
 
-SERVER_ARGS=("${APP}/server.py" --backend "$BACKEND" --mode "$MODE" --host "$HOST" --port "$PORT")
+SERVER_ARGS=("${APP}/app/server.py" --backend "$BACKEND" --mode "$MODE" --host "$HOST" --port "$PORT")
 if [[ -n "$INSTANCE" ]]; then
   INSTANCE_DATA_DIR="${KINOVA_SIM_INSTANCE_DIR:-${APP}/var/instances}"
   mkdir -p "$INSTANCE_DATA_DIR"
@@ -239,7 +239,7 @@ trap cleanup INT TERM EXIT
 
 printf 'Starting mc_rtc QP controller automatically.\n'
 printf 'Controller log: %s\n' "$MC_LOG_FILE"
-"${APP}/run_mc_rtc_sim.sh" >"$MC_LOG_FILE" 2>&1 &
+"${APP}/scripts/run_mc_rtc_sim.sh" >"$MC_LOG_FILE" 2>&1 &
 MC_PID=$!
 
 ready=0

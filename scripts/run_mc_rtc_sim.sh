@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 MC_CONFIG="${KINOVA_MC_RTC_CONFIG:-${ROOT}/simulation/kinova_webapp/config/mc_rtc_sim.yaml}"
 
 if [[ ! -f "${MC_CONFIG}" ]]; then
@@ -39,7 +39,7 @@ fi
 # Keep the simulation controller's shared library paired with its private
 # controller/state install. The physical install may contain a different
 # controller ABI and must never satisfy this simulation dependency first.
-SIM_CONTROLLER_LIB="${ROOT}/simulation/kinova_webapp/controller_install/lib"
+SIM_CONTROLLER_LIB="${ROOT}/simulation/kinova_webapp/controller/install/lib"
 if [[ -d "${SIM_CONTROLLER_LIB}" ]]; then
   export LD_LIBRARY_PATH="${SIM_CONTROLLER_LIB}:${LD_LIBRARY_PATH:-}"
 fi

@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from simulation.kinova_webapp.server import ApiHandler
+from simulation.kinova_webapp.app.server import ApiHandler
 
 
 class ServerHelpersTests(unittest.TestCase):

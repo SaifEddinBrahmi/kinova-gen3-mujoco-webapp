@@ -124,6 +124,7 @@ class Repository:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._data: dict[str, list[dict[str, Any]]] = {kind: [] for kind in KINDS}
+        self._preview_zone: dict[str, Any] | None = None
         self._load()
 
     def _load(self) -> None:
@@ -370,7 +371,28 @@ class Repository:
         raise KeyError(item_id)
 
     def enabled_zones(self) -> list[dict[str, Any]]:
-        return [zone for zone in self.list("zones") if zone.get("enabled", True)]
+        with self._lock:
+            zones = [deepcopy(zone) for zone in self._data["zones"] if zone.get("enabled", True)]
+            if self._preview_zone is not None and self._preview_zone.get("enabled", True):
+                zones.append(deepcopy(self._preview_zone))
+            return zones
+
+    def set_preview_zone(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Activate one non-persistent zone while the operator edits it."""
+        value = self._validate("zones", item)
+        value["id"] = "__preview__"
+        value["preview"] = True
+        with self._lock:
+            self._preview_zone = value
+            return deepcopy(value)
+
+    def get_preview_zone(self) -> dict[str, Any] | None:
+        with self._lock:
+            return deepcopy(self._preview_zone)
+
+    def clear_preview_zone(self) -> None:
+        with self._lock:
+            self._preview_zone = None
 
     def first_path_violation(
         self, points: Iterable[Iterable[float]]

@@ -88,7 +88,7 @@ The default remains the kinematic backend. Select the QP path explicitly with
 `./simulation/kinova_webapp/run.sh --backend mc_rtc`. This starts the isolated
 `mc_mujoco` process and the web gateway together. The environment-variable
 form remains supported for compatibility. For the two-terminal debugging
-workflow, start `run_mc_rtc_sim.sh` separately and pass `--external-mc-rtc` to
+workflow, start `scripts/run_mc_rtc_sim.sh` separately and pass `--external-mc-rtc` to
 `run.sh`.
 
 ## QP responsibilities
@@ -153,7 +153,7 @@ The recommended one-command launch is:
 ```
 
 For controller debugging, the two-terminal launch remains available: run
-`run_mc_rtc_sim.sh` in one terminal and start the web gateway with
+`scripts/run_mc_rtc_sim.sh` in one terminal and start the web gateway with
 `run.sh --backend mc_rtc --external-mc-rtc` in the other.
 
 The launcher sources ROS 2 Humble and the local mc_rtc installation before
