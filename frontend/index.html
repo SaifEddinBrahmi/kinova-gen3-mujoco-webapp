@@ -72,6 +72,13 @@
         <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="mask" aria-pressed="false">Mask</button>
         <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="detection" aria-pressed="false">Detection</button>
       </div>
+      <div id="rgb-overlay-controls" class="rgb-overlay-controls" hidden>
+        <label class="rgb-overlay-toggle">
+          <input id="rgb-charuco-toggle" type="checkbox">
+          <span>Show ChArUco detection</span>
+        </label>
+        <span id="rgb-charuco-summary" class="rgb-overlay-summary">Calibration markers are hidden.</span>
+      </div>
       <div class="camera-frame workspace-view" id="camera-frame" title="Drag to orbit, Shift-drag to pan, and use the wheel to zoom">
         <img id="live-frame" src="/api/frame.jpg" alt="Live view of the Kinova robot workspace" draggable="false">
         <div id="mc-rtc-view" class="mc-rtc-view" hidden></div>
@@ -358,6 +365,10 @@
               <strong>Browser exercise</strong>
               <p>The board is fixed at the front of the gripper. Each accepted observation pairs the reached TCP pose with the same board face seen by the virtual D435.</p>
               <div class="calibration-count"><strong id="calibration-sample-count">0 / 18</strong><span>accepted observations</span></div>
+              <div id="calibration-detection-status" class="calibration-detection-status" role="status" aria-live="polite">
+                <span class="detection-status-dot" aria-hidden="true"></span>
+                <strong>Camera detection</strong><span>Enable ChArUco detection in the D435 RGB view.</span>
+              </div>
             </div>
           </div>
 

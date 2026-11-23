@@ -148,6 +148,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not BOARD_IMAGE.is_file():
                     return self._error(HTTPStatus.NOT_FOUND, "ChArUco board image not found")
                 return self._bytes(HTTPStatus.OK, BOARD_IMAGE.read_bytes(), "image/png", "public, max-age=3600")
+            if method == "GET" and parts == ["calibration", "overlay.jpg"]:
+                frame = self.app.simulator.calibration_overlay_frame()
+                if frame is None:
+                    return self._error(HTTPStatus.SERVICE_UNAVAILABLE, "ChArUco detection view is not ready")
+                return self._bytes(HTTPStatus.OK, frame, "image/jpeg", "no-store")
             if method == "POST" and parts == ["calibration", "reset"]:
                 return self._json(HTTPStatus.OK, self.app.simulator.calibration_reset())
             if method == "POST" and parts == ["calibration", "start"]:

@@ -206,6 +206,12 @@ class Simulator:
         self._sensor_frames: dict[str, bytes | None] = {
             view: None for view in SENSOR_VIEWS
         }
+        self._calibration_overlay_frame: bytes | None = None
+        self._calibration_detection: dict[str, Any] = {
+            "markers": 0,
+            "corners": 0,
+            "ready": False,
+        }
         # Keep the latest raw RGB image. Calibration must run the ChArUco
         # detector on the image, not on a fabricated board pose.
         self._sensor_rgb: np.ndarray | None = None
@@ -618,6 +624,8 @@ class Simulator:
                         self._sensor_renderer = None
             elif not self._perception_enabled:
                 self._sensor_frames = {view: None for view in SENSOR_VIEWS}
+                self._calibration_overlay_frame = None
+                self._calibration_detection = {"markers": 0, "corners": 0, "ready": False}
         except Exception as exc:  # Rendering may be unavailable on a headless host.
             self._frame_error = str(exc)
             self._render_disabled = True
@@ -720,8 +728,65 @@ class Simulator:
         self._sensor_frames["detection"] = self._encode_image(
             overlay_bgr, ".jpg", 90
         )
+        self._update_calibration_overlay_locked(rgb)
         result["config"] = dict(self._perception_config)
         self._perception = result
+
+    def _update_calibration_overlay_locked(self, rgb: np.ndarray) -> None:
+        """Render the ChArUco detections used by the calibration lesson."""
+        overlay = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        try:
+            features = self._detect_charuco_features(rgb)
+            marker_corners = features["marker_corners"]
+            marker_ids = features["marker_ids"]
+            charuco_corners = features["charuco_corners"]
+            charuco_ids = features["charuco_ids"]
+            if marker_ids is not None and len(marker_ids):
+                cv2.aruco.drawDetectedMarkers(overlay, marker_corners, marker_ids)
+                for corners, marker_id in zip(marker_corners, marker_ids.reshape(-1)):
+                    center = np.mean(np.asarray(corners).reshape(-1, 2), axis=0)
+                    cv2.putText(
+                        overlay,
+                        str(int(marker_id)),
+                        (int(center[0]) + 4, int(center[1]) - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        (0, 255, 255),
+                        1,
+                        cv2.LINE_AA,
+                    )
+            if charuco_corners is not None and len(charuco_corners):
+                cv2.aruco.drawDetectedCornersCharuco(
+                    overlay, charuco_corners, charuco_ids, (0, 220, 0)
+                )
+            marker_count = 0 if marker_ids is None else int(len(marker_ids))
+            corner_count = 0 if charuco_ids is None else int(len(charuco_ids))
+            ready = corner_count >= VIRTUAL_CHARUCO_MIN_CORNERS
+            self._calibration_detection = {
+                "markers": marker_count,
+                "corners": corner_count,
+                "ready": ready,
+            }
+        except (cv2.error, ValueError):
+            self._calibration_detection = {"markers": 0, "corners": 0, "ready": False}
+
+        marker_count = self._calibration_detection["markers"]
+        corner_count = self._calibration_detection["corners"]
+        ready = self._calibration_detection["ready"]
+        status = "READY TO CAPTURE" if ready else "MOVE BOARD INTO VIEW"
+        color = (70, 190, 80) if ready else (0, 180, 255)
+        cv2.rectangle(overlay, (0, 0), (overlay.shape[1], 35), (20, 30, 35), -1)
+        cv2.putText(
+            overlay,
+            f"ChArUco | {marker_count} markers | {corner_count} corners | {status}",
+            (10, 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+        self._calibration_overlay_frame = self._encode_image(overlay, ".jpg", 90)
 
     @staticmethod
     def _colorize_depth(depth: np.ndarray) -> np.ndarray:
@@ -949,10 +1014,15 @@ class Simulator:
             return {
                 "pose_reached": False,
                 "sensor_updated": False,
+                "already_captured": False,
                 "capture_ready": False,
             }
         joints, _, _ = self._calibration_route_pose_locked(self._calibration_route_index)
         actual = self.data.qpos[self._qpos]
+        already_captured = any(
+            int(sample.get("index", -1)) == self._calibration_route_index
+            for sample in self._calibration_samples
+        )
         pose_reached = bool(
             float(np.max(np.abs(actual - joints))) <= CALIBRATION_JOINT_TOLERANCE
         )
@@ -967,10 +1037,11 @@ class Simulator:
         # thread to produce the image at the reached pose first.
         capture_ready = pose_reached and (
             self._thread is None or sensor_updated
-        )
+        ) and not already_captured
         return {
             "pose_reached": pose_reached,
             "sensor_updated": sensor_updated,
+            "already_captured": already_captured,
             "capture_ready": capture_ready,
         }
 
@@ -1026,6 +1097,7 @@ class Simulator:
                     "candidate": candidate,
                 },
                 "readiness": self._calibration_readiness_locked(),
+                "detection": dict(self._calibration_detection),
                 "samples": list(self._calibration_samples),
                 "reference": self._calibration_transform_summary(reference),
                 "estimate": self._calibration_transform_summary(estimate),
@@ -1075,6 +1147,13 @@ class Simulator:
         with self._lock:
             if self._calibration_route_index is None:
                 raise MotionRejected("show a calibration pose before capturing")
+            if any(
+                int(sample.get("index", -1)) == self._calibration_route_index
+                for sample in self._calibration_samples
+            ):
+                raise MotionRejected(
+                    "this calibration pose was already captured; show the next pose"
+                )
             joints, _, _ = self._calibration_route_pose_locked(self._calibration_route_index)
             actual = self.data.qpos[self._qpos].copy()
             if float(np.max(np.abs(actual - joints))) > CALIBRATION_JOINT_TOLERANCE:
@@ -1120,8 +1199,8 @@ class Simulator:
             self._calibration_status = "captured"
         return self.calibration_state()
 
-    def _detect_charuco_board_locked(self, rgb: np.ndarray) -> dict[str, Any]:
-        """Detect the rendered ChArUco board and estimate camera_T_board."""
+    def _detect_charuco_features(self, rgb: np.ndarray) -> dict[str, Any]:
+        """Detect marker outlines and refined ChArUco corners in an RGB image."""
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         # The virtual D435 image is only 640 x 480. Upscaling before detection
         # preserves the camera image while giving the small printed markers
@@ -1130,11 +1209,26 @@ class Simulator:
         detection_gray = cv2.resize(
             gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
         )
-        charuco_corners, charuco_ids, _, marker_ids = self._charuco_detector.detectBoard(
+        charuco_corners, charuco_ids, marker_corners, marker_ids = self._charuco_detector.detectBoard(
             detection_gray
         )
         if charuco_corners is not None:
             charuco_corners = charuco_corners / float(scale)
+        if marker_corners is not None:
+            marker_corners = [corners / float(scale) for corners in marker_corners]
+        return {
+            "charuco_corners": charuco_corners,
+            "charuco_ids": charuco_ids,
+            "marker_corners": marker_corners or [],
+            "marker_ids": marker_ids,
+        }
+
+    def _detect_charuco_board_locked(self, rgb: np.ndarray) -> dict[str, Any]:
+        """Detect the rendered ChArUco board and estimate camera_T_board."""
+        features = self._detect_charuco_features(rgb)
+        charuco_corners = features["charuco_corners"]
+        charuco_ids = features["charuco_ids"]
+        marker_ids = features["marker_ids"]
         marker_count = 0 if marker_ids is None else int(len(marker_ids))
         corner_count = 0 if charuco_ids is None else int(len(charuco_ids))
         if charuco_ids is None or corner_count < VIRTUAL_CHARUCO_MIN_CORNERS:
@@ -1145,7 +1239,7 @@ class Simulator:
         object_points, image_points = self._charuco_board.matchImagePoints(
             charuco_corners, charuco_ids
         )
-        height, width = gray.shape[:2]
+        height, width = rgb.shape[:2]
         fy = height / (2.0 * math.tan(math.radians(self._sensor_fovy) / 2.0))
         fx = fy
         camera_matrix = np.array(
@@ -1368,6 +1462,12 @@ class Simulator:
             if not self._perception_enabled:
                 return None
             return self._sensor_frames[name]
+
+    def calibration_overlay_frame(self) -> bytes | None:
+        with self._lock:
+            if not self._perception_enabled:
+                return None
+            return self._calibration_overlay_frame
 
     def perception(self) -> dict[str, Any]:
         with self._lock:

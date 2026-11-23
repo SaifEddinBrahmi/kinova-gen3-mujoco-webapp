@@ -274,6 +274,21 @@ body[data-mode="s1"] #camera-view-switch { grid-template-columns: 1fr; }
 .camera-view-button:last-child { border-right: 0; }
 .camera-view-button:hover { color: var(--text); background: #f2f7f7; }
 .camera-view-button.active { color: #fff; background: var(--accent-dark); }
+.rgb-overlay-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  background: #f5faf9;
+  font-size: 11px;
+}
+.rgb-overlay-toggle { display: inline-flex; align-items: center; gap: 7px; color: var(--text); font-weight: 700; cursor: pointer; }
+.rgb-overlay-toggle input { accent-color: var(--accent-dark); }
+.rgb-overlay-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .camera-frame {
   position: relative;
@@ -797,6 +812,12 @@ fieldset { min-width: 0; margin: 0; }
 .calibration-count { display: flex; align-items: baseline; gap: 8px; margin-top: 5px; color: var(--accent-dark); }
 .calibration-count strong { font-size: 20px; }
 .calibration-count span { color: var(--muted); font-size: 10px; }
+.calibration-detection-status { display: grid; grid-template-columns: 8px auto minmax(0, 1fr); align-items: center; gap: 6px; margin-top: 6px; color: var(--muted); font-size: 10px; }
+.calibration-detection-status strong { color: var(--text); font-size: 10px; }
+.calibration-detection-status span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detection-status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); }
+.calibration-detection-status.ready .detection-status-dot { background: var(--success); }
+.calibration-detection-status.ready { color: #17623f; }
 .calibration-step-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
 .calibration-card { display: grid; grid-template-columns: 27px minmax(0, 1fr); align-items: start; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
 .calibration-step-number { display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; color: #fff; background: var(--accent); font-size: 12px; font-weight: 800; }

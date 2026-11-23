@@ -265,6 +265,23 @@ class SimulatorTests(unittest.TestCase):
             second["route"]["candidate"]["joints_deg"],
         )
 
+    def test_calibration_pose_cannot_be_captured_twice(self):
+        import mujoco
+
+        self.simulator.calibration_start()
+        self.simulator.calibration_next()
+        self.simulator.calibration_move()
+        with self.simulator._lock:
+            joints, _, _ = self.simulator._calibration_route_pose_locked(0)
+            self.simulator.data.qpos[self.simulator._qpos] = joints
+            mujoco.mj_forward(self.simulator.model, self.simulator.data)
+
+        captured = self.simulator.calibration_capture()
+        self.assertTrue(captured["readiness"]["already_captured"])
+        self.assertFalse(captured["readiness"]["capture_ready"])
+        with self.assertRaisesRegex(MotionRejected, "already captured"):
+            self.simulator.calibration_capture()
+
     def test_perception_camera_uses_active_calibration(self):
         camera = self.simulator.state()["perception_camera"]
         self.assertEqual(camera["model"], "Intel RealSense D435")

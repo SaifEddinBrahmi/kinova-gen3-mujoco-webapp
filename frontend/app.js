@@ -11,6 +11,7 @@ const appState = {
   calibration: {},
   mode: "s2",
   cameraView: "workspace",
+  charucoOverlay: false,
   sequenceSteps: [],
   editingActionId: null,
   editingAction: null,
@@ -503,6 +504,7 @@ function setupTabs() {
     tab.addEventListener("click", () => {
       activate(tab);
       if (tab.dataset.tab === "calibration") {
+        appState.charucoOverlay = false;
         setCameraView("rgb");
         api("/api/calibration/start", { method: "POST" })
           .then((value) => {
@@ -535,6 +537,7 @@ function setupTabs() {
   if (initial) {
     activate(initial);
     if (initial.dataset.tab === "calibration") {
+      appState.charucoOverlay = false;
       setCameraView("rgb");
       api("/api/calibration/start", { method: "POST" })
         .then((value) => {
@@ -579,27 +582,46 @@ const cameraViews = {
   },
 };
 
+function cameraEndpoint() {
+  if (appState.cameraView === "rgb" && appState.charucoOverlay) {
+    return "/api/calibration/overlay.jpg";
+  }
+  return cameraViews[appState.cameraView].endpoint;
+}
+
 function setCameraView(view) {
   if (!cameraViews[view]) return;
   if (appState.mode === "s1" && view !== "workspace") view = "workspace";
   appState.cameraView = view;
   const details = cameraViews[view];
   $("#camera-title").textContent = details.title;
-  $("#camera-subtitle").textContent = details.subtitle;
+  $("#camera-subtitle").textContent = view === "rgb" && appState.charucoOverlay
+    ? "RGB perception with ChArUco marker and corner overlay"
+    : details.subtitle;
   const image = $("#live-frame");
-  image.alt = details.alt;
+  image.alt = view === "rgb" && appState.charucoOverlay
+    ? "D435 RGB image with ChArUco marker and corner detections"
+    : details.alt;
   $("#camera-frame").classList.toggle("sensor-view", view !== "workspace");
   $("#camera-frame").classList.toggle("workspace-view", view === "workspace");
   $("#camera-frame").title = view === "workspace"
     ? "Drag to orbit, Shift-drag to pan, and use the wheel to zoom"
-    : details.subtitle;
+    : view === "rgb" && appState.charucoOverlay
+      ? "Detected ChArUco markers and refined corners from the D435 RGB image"
+      : details.subtitle;
   $(".camera-tools").hidden = view !== "workspace";
   $$("[data-camera-view]").forEach((button) => {
     const active = button.dataset.cameraView === view;
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
   });
-  image.src = `${details.endpoint}?t=${Date.now()}`;
+  const overlayControls = $("#rgb-overlay-controls");
+  if (overlayControls) overlayControls.hidden = view !== "rgb";
+  const overlayToggle = $("#rgb-charuco-toggle");
+  if (overlayToggle) overlayToggle.checked = view === "rgb" && appState.charucoOverlay;
+  const summary = $("#rgb-charuco-summary");
+  if (summary && view !== "rgb") summary.textContent = "Calibration markers are hidden.";
+  image.src = `${cameraEndpoint()}?t=${Date.now()}`;
 }
 
 function setupCamera() {
@@ -607,7 +629,7 @@ function setupCamera() {
   const frame = $("#camera-frame");
   const error = $("#camera-error");
   const refresh = () => {
-    image.src = `${cameraViews[appState.cameraView].endpoint}?t=${Date.now()}`;
+    image.src = `${cameraEndpoint()}?t=${Date.now()}`;
   };
   image.addEventListener("load", () => {
     error.hidden = true;
@@ -620,6 +642,20 @@ function setupCamera() {
   });
   $$("[data-camera-view]").forEach((button) => {
     button.addEventListener("click", () => setCameraView(button.dataset.cameraView));
+  });
+  const overlayToggle = $("#rgb-charuco-toggle");
+  overlayToggle?.addEventListener("change", () => {
+    appState.charucoOverlay = overlayToggle.checked;
+    if (appState.cameraView === "rgb") {
+      const details = cameraViews.rgb;
+      $("#camera-subtitle").textContent = appState.charucoOverlay
+        ? "RGB perception with ChArUco marker and corner overlay"
+        : details.subtitle;
+      $("#live-frame").alt = appState.charucoOverlay
+        ? "D435 RGB image with ChArUco marker and corner detections"
+        : details.alt;
+      $("#live-frame").src = `${cameraEndpoint()}?t=${Date.now()}`;
+    }
   });
   const requestedView = new URLSearchParams(window.location.search).get("view");
   setCameraView(cameraViews[requestedView] ? requestedView : appState.cameraView);
@@ -811,13 +847,16 @@ function renderCalibration() {
   if (move) move.disabled = !candidate || state.status === "moving";
   if (next) next.disabled = state.status === "moving";
   if (capture) {
-    const ready = state.readiness?.capture_ready === true;
+    const alreadyCaptured = state.readiness?.already_captured === true;
+    const ready = state.readiness?.capture_ready === true && !alreadyCaptured;
     capture.disabled = !ready;
     capture.classList.toggle("ready", ready);
   }
   if (captureStatus) {
     captureStatus.textContent = state.status === "moving"
       ? "Moving... capture is locked until the pose settles."
+      : state.readiness?.already_captured === true
+        ? "Observation already accepted. Show the next pose."
       : state.readiness?.capture_ready === true
         ? "Pose and D435 frame are ready. Capture this observation."
         : state.status === "captured"
@@ -827,6 +866,21 @@ function renderCalibration() {
   if (compute) compute.disabled = samples.length < 12;
   if (validate) validate.disabled = !state.estimate;
   if (apply) apply.disabled = state.validation?.accepted !== true;
+  const detectionStatus = $("#calibration-detection-status");
+  if (detectionStatus) {
+    const detection = state.detection || {};
+    const ready = detection.ready === true;
+    detectionStatus.className = `calibration-detection-status ${ready ? "ready" : "waiting"}`;
+    $("strong", detectionStatus).textContent = ready ? "Ready to capture" : "Camera detection";
+    $("span:last-child", detectionStatus).textContent = `${Number(detection.markers || 0)} markers · ${Number(detection.corners || 0)} corners detected`;
+  }
+  const rgbSummary = $("#rgb-charuco-summary");
+  if (rgbSummary) {
+    const detection = state.detection || {};
+    rgbSummary.textContent = appState.charucoOverlay
+      ? `${detection.ready === true ? "Ready" : "Waiting"} · ${Number(detection.markers || 0)} markers · ${Number(detection.corners || 0)} corners`
+      : "Calibration markers are hidden.";
+  }
   const reference = $("#calibration-reference");
   const estimate = $("#calibration-estimate");
   const validation = $("#calibration-validation");
