@@ -8,6 +8,7 @@ const appState = {
   zonePreview: null,
   zoneAppliedSignature: "",
   perception: {},
+  calibration: {},
   mode: "s2",
   cameraView: "workspace",
   sequenceSteps: [],
@@ -229,33 +230,29 @@ function applyMode() {
     const s2Tab = $("#tab-vision");
     const codeLabTab = $("#tab-code-lab");
     if (s2Tab?.classList.contains("active") || codeLabTab?.classList.contains("active")) {
-      const actionsTab = $("#tab-actions");
-      if (actionsTab) {
-        actionsTab.classList.add("active");
-        actionsTab.setAttribute("aria-selected", "true");
-        $("#panel-actions").hidden = false;
-      }
-      [s2Tab, codeLabTab].forEach((tab) => {
-        if (!tab) return;
-        tab.classList.remove("active");
-        tab.setAttribute("aria-selected", "false");
+      $$(".tab").forEach((tab) => {
+        const active = tab.id === "tab-actions";
+        tab.classList.toggle("active", active);
+        tab.setAttribute("aria-selected", String(active));
       });
-      $("#panel-vision").hidden = true;
-      $("#panel-code-lab").hidden = true;
     }
   }
-  // Mode updates may touch S2 tabs, but they must never reveal every S2 panel.
-  // Keep exactly one tab panel visible after each state refresh.
-  const activeTab = $(".tab.active");
-  if (activeTab) {
-    $$(".tab-panel").forEach((panel) => {
-      panel.hidden = panel.id !== `panel-${activeTab.dataset.tab}`;
-    });
-    $("#workspace-layout")?.classList.toggle(
-      "code-lab-active",
-      activeTab.dataset.tab === "code-lab",
-    );
-  }
+  // Mode updates must never reveal multiple panels or leave a hidden tab active.
+  const activeTab = $(".tab.active:not([hidden])") || $("#tab-actions");
+  $$(".tab").forEach((tab) => {
+    const active = tab === activeTab && !tab.hidden;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+  });
+  $$(".tab-panel").forEach((panel) => {
+    const visible = activeTab && panel.id === `panel-${activeTab.dataset.tab}`;
+    panel.classList.toggle("active", visible);
+    panel.hidden = !visible;
+  });
+  $("#workspace-layout")?.classList.toggle(
+    "code-lab-active",
+    activeTab?.dataset.tab === "code-lab",
+  );
 }
 
 function renderRobotState() {
@@ -341,6 +338,8 @@ function renderRobotState() {
     }
   });
   updateMotionStatus();
+  appState.calibration = appState.robot.calibration || appState.calibration || {};
+  renderCalibration();
   updateVisionChallengeState();
   if (appState.lastBackend !== appState.robot.backend) {
     appState.lastBackend = appState.robot.backend;
@@ -503,23 +502,48 @@ function setupTabs() {
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => {
       activate(tab);
+      if (tab.dataset.tab === "calibration") {
+        setCameraView("rgb");
+        api("/api/calibration/start", { method: "POST" })
+          .then((value) => {
+            appState.calibration = value;
+            renderCalibration();
+            refreshState();
+          })
+          .catch((error) => toast(error.message || "Unable to start calibration view", "error"));
+      }
       window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${tab.dataset.tab}`);
     });
     tab.addEventListener("keydown", (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
+      const visibleTabs = tabs.filter((item) => !item.hidden);
+      const currentIndex = Math.max(0, visibleTabs.indexOf(tab));
       const nextIndex = event.key === "Home"
         ? 0
         : event.key === "End"
-        ? tabs.length - 1
-        : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-      tabs[nextIndex].focus();
-      activate(tabs[nextIndex]);
+        ? visibleTabs.length - 1
+        : (currentIndex + (event.key === "ArrowRight" ? 1 : -1) + visibleTabs.length) % visibleTabs.length;
+      const nextTab = visibleTabs[nextIndex];
+      if (!nextTab) return;
+      nextTab.focus();
+      activate(nextTab);
     });
   });
   const requested = window.location.hash.replace(/^#/, "");
   const initial = tabs.find((tab) => tab.dataset.tab === requested);
-  if (initial) activate(initial);
+  if (initial) {
+    activate(initial);
+    if (initial.dataset.tab === "calibration") {
+      setCameraView("rgb");
+      api("/api/calibration/start", { method: "POST" })
+        .then((value) => {
+          appState.calibration = value;
+          renderCalibration();
+        })
+        .catch((error) => toast(error.message || "Unable to start calibration view", "error"));
+    }
+  }
 }
 
 const cameraViews = {
@@ -754,6 +778,116 @@ async function refreshPerception({ silent = true } = {}) {
     renderPerception();
     if (!silent) toast(error.message || "Unable to load perception state", "error");
   }
+}
+
+function calibrationTranslation(summary) {
+  const values = summary?.translation_mm || [];
+  return values.length === 3 ? values.map((value) => Number(value).toFixed(1)).join(" / ") + " mm" : "--";
+}
+
+function renderCalibration() {
+  const state = appState.calibration || {};
+  const route = state.route || {};
+  const samples = Array.isArray(state.samples) ? state.samples : [];
+  const candidate = route.candidate;
+  const status = String(state.status || "ready").replaceAll("_", " ");
+  const badge = $("#calibration-status-badge");
+  if (badge) badge.textContent = status.replace(/\b\w/g, (letter) => letter.toUpperCase());
+  const count = $("#calibration-sample-count");
+  if (count) count.textContent = `${samples.length} / ${route.total || 18}`;
+  const candidateText = $("#calibration-candidate-text");
+  if (candidateText) {
+    candidateText.textContent = candidate
+      ? `${candidate.label || `Pose ${candidate.number}`} · J1 ${Number(candidate.joints_deg?.[0] || 0).toFixed(1)}° · J2 ${Number(candidate.joints_deg?.[1] || 0).toFixed(1)}°`
+      : "Select the next safe robot pose.";
+  }
+  const move = $("#calibration-move");
+  const next = $("#calibration-next");
+  const capture = $("#calibration-capture");
+  const captureStatus = $("#calibration-capture-status");
+  const compute = $("#calibration-compute");
+  const validate = $("#calibration-validate");
+  const apply = $("#calibration-apply");
+  if (move) move.disabled = !candidate || state.status === "moving";
+  if (next) next.disabled = state.status === "moving";
+  if (capture) {
+    const ready = state.readiness?.capture_ready === true;
+    capture.disabled = !ready;
+    capture.classList.toggle("ready", ready);
+  }
+  if (captureStatus) {
+    captureStatus.textContent = state.status === "moving"
+      ? "Moving... capture is locked until the pose settles."
+      : state.readiness?.capture_ready === true
+        ? "Pose and D435 frame are ready. Capture this observation."
+        : state.status === "captured"
+          ? "Observation accepted. Show the next pose."
+          : "Wait for the robot and D435 frame.";
+  }
+  if (compute) compute.disabled = samples.length < 12;
+  if (validate) validate.disabled = !state.estimate;
+  if (apply) apply.disabled = state.validation?.accepted !== true;
+  const reference = $("#calibration-reference");
+  const estimate = $("#calibration-estimate");
+  const validation = $("#calibration-validation");
+  if (reference) reference.textContent = state.reference ? calibrationTranslation(state.reference) : "--";
+  if (estimate) estimate.textContent = state.estimate ? calibrationTranslation(state.estimate) : "--";
+  if (validation) {
+    const result = state.validation;
+    validation.textContent = result
+      ? `${result.translation_rms_mm} mm / ${result.rotation_rms_deg}°${result.accepted ? " · accepted" : " · review"}`
+      : "--";
+  }
+  const feedback = $("#calibration-feedback");
+  if (feedback) {
+    let title = "Ready";
+    let detail = "Show the first pose to begin.";
+    let level = "";
+    if (state.status === "candidate") detail = "Move to the displayed pose, then capture it.";
+    if (state.status === "moving") { detail = "The robot is moving to the selected calibration pose."; level = "warning"; }
+    if (state.status === "ready_to_capture") detail = "Pose reached and D435 image updated. Capture this observation.";
+    if (state.status === "captured") { detail = "Observation accepted. Continue with the next pose."; level = "success"; }
+    if (state.status === "computed") detail = "Calibration computed. Validate it before applying it.";
+    if (state.status === "validated") { detail = "Calibration passed the simulated holdout check."; level = "success"; }
+    if (state.status === "applied") { detail = "The simulated perception transform is now using the student result."; level = "success"; }
+    if (state.status === "reference_restored") detail = "The reference transform is active again.";
+    if (state.status === "validation_failed") { detail = "The estimate did not pass the holdout check."; level = "error"; }
+    if (samples.length) title = `${samples.length} observation${samples.length === 1 ? "" : "s"} recorded`;
+    feedback.className = `calibration-feedback${level ? ` ${level}` : ""}`;
+    feedback.innerHTML = `<strong>${escapeHtml(title)}</strong><span>${escapeHtml(detail)}</span>`;
+  }
+}
+
+async function refreshCalibration({ silent = true } = {}) {
+  try {
+    appState.calibration = await api("/api/calibration");
+    renderCalibration();
+  } catch (error) {
+    if (!silent) toast(error.message || "Unable to load calibration state", "error");
+  }
+}
+
+function setupCalibration() {
+  const actions = {
+    "#calibration-reset": ["/api/calibration/reset", "Calibration exercise reset"],
+    "#calibration-next": ["/api/calibration/next", "Next calibration pose selected"],
+    "#calibration-move": ["/api/calibration/move", "Moving to calibration pose"],
+    "#calibration-capture": ["/api/calibration/capture", "Observation captured"],
+    "#calibration-compute": ["/api/calibration/compute", "Calibration computed"],
+    "#calibration-validate": ["/api/calibration/validate", "Calibration validated"],
+    "#calibration-apply": ["/api/calibration/apply", "Simulated calibration applied"],
+    "#calibration-restore": ["/api/calibration/restore", "Reference calibration restored"],
+  };
+  Object.entries(actions).forEach(([selector, [endpoint, message]]) => {
+    const button = $(selector);
+    if (!button) return;
+    button.addEventListener("click", () => withBusy(button, async () => {
+      appState.calibration = await api(endpoint, { method: "POST" });
+      renderCalibration();
+      await refreshState();
+      toast(message);
+    }).catch(() => {}));
+  });
 }
 
 function setVisionChallengeMessage(title, detail, level = "") {
@@ -2163,6 +2297,7 @@ async function initialize() {
   setupTabs();
   setupCamera();
   setupVision();
+  setupCalibration();
   setupCodeLab();
   setupCodeLabIntegration();
   setupJog();

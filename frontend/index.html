@@ -104,6 +104,7 @@
         <button class="tab active" id="tab-actions" type="button" role="tab" aria-selected="true" aria-controls="panel-actions" data-tab="actions">Actions</button>
         <button class="tab" id="tab-sequences" type="button" role="tab" aria-selected="false" aria-controls="panel-sequences" data-tab="sequences">Sequences</button>
         <button class="tab" id="tab-vision" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-vision" data-tab="vision">Vision</button>
+        <button class="tab" id="tab-calibration" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-calibration" data-tab="calibration">Calibration</button>
         <button class="tab" id="tab-code-lab" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-code-lab" data-tab="code-lab">Code Lab</button>
         <button class="tab" id="tab-object" type="button" role="tab" aria-selected="false" aria-controls="panel-object" data-tab="object">Object</button>
         <button class="tab" id="tab-zones" type="button" role="tab" aria-selected="false" aria-controls="panel-zones" data-tab="zones">Zones</button>
@@ -336,6 +337,67 @@
               <button class="button primary" type="submit">Apply thresholds</button>
             </div>
           </form>
+        </section>
+
+        <section class="tab-panel" id="panel-calibration" data-mode="s2" role="tabpanel" aria-labelledby="tab-calibration" hidden>
+          <div class="section-heading vision-heading">
+            <div>
+              <h2>Camera calibration</h2>
+              <p>Record paired robot and virtual ChArUco observations</p>
+            </div>
+            <span id="calibration-status-badge" class="code-lab-badge">Ready</span>
+          </div>
+
+          <div class="calibration-intro">
+            <div class="calibration-board-preview" aria-label="Virtual ChArUco board preview">
+              <img class="charuco-board" src="/api/calibration/board.png" alt="The exact 7 by 5 ChArUco calibration board">
+              <strong>Gripper-mounted ChArUco board</strong>
+              <span>7 × 5 · DICT_5X5_1000 · 35 / 26 mm</span>
+            </div>
+            <div class="calibration-explanation">
+              <strong>Browser exercise</strong>
+              <p>The board is fixed at the front of the gripper. Each accepted observation pairs the reached TCP pose with the same board face seen by the virtual D435.</p>
+              <div class="calibration-count"><strong id="calibration-sample-count">0 / 18</strong><span>accepted observations</span></div>
+            </div>
+          </div>
+
+          <div class="calibration-step-grid">
+            <section class="calibration-card">
+              <span class="calibration-step-number">1</span>
+              <div><h3>Choose a pose</h3><p id="calibration-candidate-text">Select the next safe robot pose.</p></div>
+              <div class="calibration-actions">
+                <button id="calibration-next" class="button secondary" type="button">Show next pose</button>
+                <button id="calibration-move" class="button primary" type="button" disabled>Move to pose</button>
+              </div>
+            </section>
+            <section class="calibration-card">
+              <span class="calibration-step-number">2</span>
+              <div><h3>Capture observation</h3><p id="calibration-capture-status">Wait for the robot and D435 frame.</p></div>
+              <button id="calibration-capture" class="button primary calibration-capture-button" type="button" disabled>Capture observation</button>
+            </section>
+            <section class="calibration-card">
+              <span class="calibration-step-number">3</span>
+              <div><h3>Compute and verify</h3><p>Use at least 12 poses. The recommended route contains 18.</p></div>
+              <div class="calibration-actions">
+                <button id="calibration-compute" class="button secondary" type="button" disabled>Compute calibration</button>
+                <button id="calibration-validate" class="button secondary" type="button" disabled>Validate</button>
+              </div>
+            </section>
+          </div>
+
+          <div id="calibration-feedback" class="calibration-feedback" role="status" aria-live="polite">
+            <strong>Ready</strong><span>Show the first pose to begin.</span>
+          </div>
+          <div class="calibration-results">
+            <div><span>Reference frame</span><strong id="calibration-reference">--</strong></div>
+            <div><span>Computed frame</span><strong id="calibration-estimate">--</strong></div>
+            <div><span>Validation</span><strong id="calibration-validation">--</strong></div>
+            <div class="calibration-result-actions">
+              <button id="calibration-apply" class="button success-button" type="button" disabled>Apply simulated result</button>
+              <button id="calibration-restore" class="button secondary" type="button">Restore reference</button>
+              <button id="calibration-reset" class="button secondary" type="button">Reset exercise</button>
+            </div>
+          </div>
         </section>
 
         <section class="tab-panel" id="panel-code-lab" data-mode="s2" role="tabpanel" aria-labelledby="tab-code-lab" hidden>

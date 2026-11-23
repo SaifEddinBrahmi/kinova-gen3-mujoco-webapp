@@ -10,6 +10,7 @@ from simulation.kinova_webapp.app.simulator import (
     HOME,
     MODEL_PATH,
     MotionRejected,
+    PHYSICAL_CALIBRATION_ROUTE,
     Simulator,
     _matrix_to_quaternion,
     _quaternion_to_matrix,
@@ -224,6 +225,45 @@ class SimulatorTests(unittest.TestCase):
         self.assertAlmostEqual(reset["elevation"], initial["elevation"])
         with self.assertRaises(MotionRejected):
             self.simulator.move_camera(azimuth=float("nan"))
+
+    def test_virtual_charuco_calibration_workflow(self):
+        import mujoco
+
+        self.simulator.calibration_start()
+        for index in range(len(PHYSICAL_CALIBRATION_ROUTE)):
+            self.simulator.calibration_next()
+            self.simulator.calibration_move()
+            with self.simulator._lock:
+                joints, _, _ = self.simulator._calibration_route_pose_locked(index)
+                self.simulator.data.qpos[self.simulator._qpos] = joints
+                mujoco.mj_forward(self.simulator.model, self.simulator.data)
+            self.simulator.calibration_capture()
+
+        state = self.simulator.calibration_compute()
+        self.assertEqual(len(state["samples"]), len(PHYSICAL_CALIBRATION_ROUTE))
+        self.assertEqual(
+            state["route"]["candidate"]["label"],
+            PHYSICAL_CALIBRATION_ROUTE[-1][0],
+        )
+        self.assertGreaterEqual(state["samples"][0]["markers"], 4)
+        self.assertGreaterEqual(state["samples"][0]["corners"], 4)
+        self.assertLess(state["samples"][0]["reprojection_error_px"], 1.0)
+        validated = self.simulator.calibration_validate()
+        self.assertTrue(validated["validation"]["accepted"])
+        self.assertEqual(self.simulator.calibration_apply()["active_source"], "student")
+        self.assertEqual(self.simulator.calibration_restore()["active_source"], "reference")
+
+    def test_calibration_next_pose_updates_the_visible_candidate(self):
+        self.simulator.calibration_start()
+        first = self.simulator.calibration_next()
+        second = self.simulator.calibration_next()
+        self.assertEqual(first["route"]["current"], 0)
+        self.assertEqual(second["route"]["current"], 1)
+        self.assertEqual(second["status"], "candidate")
+        self.assertNotEqual(
+            first["route"]["candidate"]["joints_deg"],
+            second["route"]["candidate"]["joints_deg"],
+        )
 
     def test_perception_camera_uses_active_calibration(self):
         camera = self.simulator.state()["perception_camera"]

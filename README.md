@@ -43,6 +43,8 @@ For installation and classroom operation, read
 [`docs/CLASSROOM_GUIDE.md`](docs/CLASSROOM_GUIDE.md).
 
 For the browser exercises, read [`docs/CODE_LAB.md`](docs/CODE_LAB.md).
+For the separate simulated ChArUco workflow, read
+[`docs/CALIBRATION_BROWSER.md`](docs/CALIBRATION_BROWSER.md).
 
 The `controller/build/`, `controller/install/`, `var/instances/`, and
 `TP/submissions/` contents are local runtime data and are not part of the

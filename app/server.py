@@ -8,6 +8,9 @@ JSON API (all request bodies and successful non-frame responses are JSON):
   GET  /api/perception                    -> virtual RGB-D detection result
   GET  /api/perception/{view}             -> rgb/depth/mask/detection image
   PATCH /api/perception/config            -> update OpenCV HSV thresholds
+  GET  /api/calibration                    -> virtual ChArUco calibration state
+  GET  /api/calibration/board.png          -> the exact printed ChArUco target
+  POST /api/calibration/{step}             -> run a calibration exercise step
   POST /api/reset | /api/stop             -> state
   POST /api/home                          -> smooth motion to configured home
   POST /api/jog {type:"joint",joint:0..6,delta:radians}
@@ -74,6 +77,7 @@ except ImportError:
 APP_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = APP_ROOT / "frontend"
 DEFAULT_DATA = APP_ROOT / "var" / "state.json"
+BOARD_IMAGE = APP_ROOT.parent.parent / "calibration/charuco/board/charuco_7x5_35mm_26mm_dict5x5_1000_600dpi.png"
 LOGGER = logging.getLogger("kinova_webapp.server")
 
 
@@ -138,6 +142,30 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self._json(
                     HTTPStatus.OK, self.app.simulator.perception()
                 )
+            if method == "GET" and parts == ["calibration"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_state())
+            if method == "GET" and parts == ["calibration", "board.png"]:
+                if not BOARD_IMAGE.is_file():
+                    return self._error(HTTPStatus.NOT_FOUND, "ChArUco board image not found")
+                return self._bytes(HTTPStatus.OK, BOARD_IMAGE.read_bytes(), "image/png", "public, max-age=3600")
+            if method == "POST" and parts == ["calibration", "reset"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_reset())
+            if method == "POST" and parts == ["calibration", "start"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_start())
+            if method == "POST" and parts == ["calibration", "next"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_next())
+            if method == "POST" and parts == ["calibration", "move"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_move())
+            if method == "POST" and parts == ["calibration", "capture"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_capture())
+            if method == "POST" and parts == ["calibration", "compute"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_compute())
+            if method == "POST" and parts == ["calibration", "validate"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_validate())
+            if method == "POST" and parts == ["calibration", "apply"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_apply())
+            if method == "POST" and parts == ["calibration", "restore"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_restore())
             if method == "GET" and len(parts) == 2 and parts[0] == "perception":
                 requested = parts[1].lower()
                 view = requested.rsplit(".", 1)[0]
