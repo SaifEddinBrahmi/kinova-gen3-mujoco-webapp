@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
 from simulation.kinova_webapp.app.repository import Repository
@@ -182,6 +183,45 @@ class SimulatorTests(unittest.TestCase):
         )
         with self.assertRaises(MotionRejected):
             self.simulator.set_object_pose([1.2, 0.0, 0.1], [1, 0, 0, 0])
+
+    def test_object_toggle_preserves_pose_and_removes_geometry_and_contacts(self):
+        simulator = self.simulator
+        position = [0.60, 0.10, 0.07]
+        quaternion = [1.0, 0.0, 0.0, 0.0]
+        simulator.set_object_pose(position, quaternion)
+
+        model, data = simulator.model, simulator.data
+        scene = mujoco.MjvScene(model, maxgeom=1000)
+        geom_type = mujoco.mjtObj.mjOBJ_GEOM
+
+        def object_is_visible():
+            mujoco.mjv_updateScene(
+                model, data, mujoco.MjvOption(), None, mujoco.MjvCamera(),
+                mujoco.mjtCatBit.mjCAT_ALL, scene,
+            )
+            return any(
+                geom.objtype == geom_type and geom.objid in simulator._object_geoms
+                for geom in scene.geoms[:scene.ngeom]
+            )
+
+        def object_has_contact():
+            return any(simulator._object_geom in contact.geom for contact in data.contact)
+
+        self.assertTrue(object_is_visible())
+        self.assertTrue(object_has_contact())
+        self.assertFalse(simulator.set_object_enabled(False)["object"]["enabled"])
+        self.assertFalse(object_is_visible())
+        self.assertFalse(object_has_contact())
+        with self.assertRaises(MotionRejected):
+            simulator.set_object_pose(position, quaternion)
+        for _ in range(10):
+            simulator._step_kinematic_servo(model.opt.timestep)
+        state = simulator.set_object_enabled(True)
+        self.assertTrue(state["object"]["enabled"])
+        np.testing.assert_allclose(state["object"]["position"], position)
+        np.testing.assert_allclose(state["object"]["quaternion"], quaternion)
+        self.assertTrue(object_is_visible())
+        self.assertTrue(object_has_contact())
 
     def test_gripper_only_action_preserves_arm_target(self):
         before = self.simulator.state()["joint_targets"]

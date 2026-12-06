@@ -19,6 +19,7 @@ JSON API (all request bodies and successful non-frame responses are JSON):
   POST /api/targets/cartesian
        {position:[x,y,z],quaternion?:[w,x,y,z]} -> state
   POST /api/gripper {target:0..1}          -> state
+  PATCH /api/object {enabled:true|false}  -> state
 
   GET  /api/actions                       -> {items:[action]}
   POST /api/actions {name,type,...}        -> action (201). Missing pose values
@@ -113,6 +114,25 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         path = unquote(urlsplit(self.path).path)
+        parts = [part for part in path[5:].split("/") if part] if path.startswith("/api/") else []
+        is_motion_request = (
+            method in {"POST", "PATCH"} and parts and (
+                parts[0] in {"home", "jog", "gripper", "object", "speed", "targets", "reset"}
+                or parts == ["calibration", "move"]
+                or (len(parts) == 3 and parts[0] in {"actions", "sequences"}
+                    and parts[2] in {"run", "execute"})
+            )
+        )
+        if is_motion_request or (method == "POST" and parts in (["stop"], ["cancel"])):
+            with self.app.motion_lock:
+                if is_motion_request and self.app.sequence_status()["running"]:
+                    return self._error(
+                        HTTPStatus.CONFLICT, "Stop the running sequence before sending another motion command."
+                    )
+                return self._route(method, path)
+        return self._route(method, path)
+
+    def _route(self, method: str, path: str) -> None:
         try:
             if not path.startswith("/api/"):
                 if method != "GET":
@@ -234,6 +254,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self._json(
                     HTTPStatus.OK,
                     self.app.simulator.set_gripper(body.get("target", body.get("position"))),
+                )
+            if method == "PATCH" and parts == ["object"]:
+                return self._json(
+                    HTTPStatus.OK,
+                    self.app.simulator.set_object_enabled(self._body().get("enabled")),
                 )
             if method == "POST" and parts == ["object", "pose"]:
                 body = self._body()
@@ -444,6 +469,7 @@ class KinovaServer(ThreadingHTTPServer):
         self.repository = repository
         self.simulator = simulator
         self.submissions_dir = Path(submissions_dir or APP_ROOT / "TP" / "submissions")
+        self.motion_lock = threading.Lock()
         self._sequence_cancel = threading.Event()
         self._sequence_thread: threading.Thread | None = None
         self._sequence_status = "idle"
@@ -549,10 +575,14 @@ class KinovaServer(ThreadingHTTPServer):
                             self._sequence_status = "cancelled"
                             return
                     else:
-                        if action_id == HOME_ACTION_ID:
-                            self.simulator.go_home()
-                        else:
-                            self.simulator.execute_action(action)
+                        with self.motion_lock:
+                            if self._sequence_cancel.is_set():
+                                self._sequence_status = "cancelled"
+                                return
+                            if action_id == HOME_ACTION_ID:
+                                self.simulator.go_home()
+                            else:
+                                self.simulator.execute_action(action)
                     timeout = 90.0 if action_id == HOME_ACTION_ID else float(action.get("duration", 2.0)) + 6.0
                     deadline = time.monotonic() + timeout
                     while time.monotonic() < deadline:

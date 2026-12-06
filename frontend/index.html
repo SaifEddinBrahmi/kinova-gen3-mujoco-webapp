@@ -34,10 +34,10 @@
     </div>
 
     <div class="global-actions">
-      <button id="home-button" class="button primary" type="button" title="Move the robot smoothly to its home position">
+      <button id="home-button" class="button primary" type="button" data-manual-motion title="Move the robot smoothly to its home position">
         <span class="button-icon" aria-hidden="true">⌂</span> Return home
       </button>
-      <button id="reset-button" class="button secondary" type="button">
+      <button id="reset-button" class="button secondary" type="button" data-manual-motion>
         <span class="button-icon" aria-hidden="true">↻</span> Reset
       </button>
       <button id="stop-button" class="button danger" type="button">
@@ -178,7 +178,6 @@
             <section id="action-pose-editor" class="inline-type-editor" hidden>
               <div class="panel-toolbar"><div><h2>Cartesian pose</h2><p>Independent axes, 1 mm or 1° per click</p></div></div>
               <div id="cartesian-list" class="cartesian-grid" aria-label="Cartesian controls"></div>
-              <button id="apply-cartesian-button" class="button primary pose-apply" type="button">Apply Cartesian pose</button>
             </section>
 
             <section id="action-gripper-editor" class="inline-type-editor" hidden>
@@ -231,12 +230,12 @@
 
             <label class="speed-control inline-speed-control" for="speed-slider">
               <span><strong>Motion speed</strong><output id="speed-value">50%</output></span>
-              <input id="speed-slider" type="range" min="10" max="100" step="10" value="50">
+              <input id="speed-slider" type="range" min="10" max="100" step="10" value="50" data-manual-motion>
             </label>
 
             <div class="inline-editor-actions">
               <button id="action-editor-close" class="button secondary" type="button">Cancel</button>
-              <button id="action-editor-preview" class="button secondary" type="button">Preview</button>
+              <button id="action-editor-preview" class="button secondary" type="button" data-manual-motion>Test motion</button>
               <button class="button primary" type="submit">Save action</button>
             </div>
           </form>
@@ -381,7 +380,7 @@
               <div><h3>Choose a pose</h3><p id="calibration-candidate-text">Select the next safe robot pose.</p></div>
               <div class="calibration-actions">
                 <button id="calibration-next" class="button secondary" type="button">Show next pose</button>
-                <button id="calibration-move" class="button primary" type="button" disabled>Move to pose</button>
+                <button id="calibration-move" class="button primary" type="button" data-manual-motion disabled>Move to pose</button>
               </div>
             </section>
             <section class="calibration-card">
@@ -474,6 +473,7 @@
         <section class="tab-panel" id="panel-object" role="tabpanel" aria-labelledby="tab-object" hidden>
           <div class="section-heading">
             <div><h2>Object pose</h2><p>Place and orient the teaching object in the robot-base frame</p></div>
+            <button id="object-toggle" class="button secondary" type="button" data-manual-motion disabled>Deactivate object</button>
           </div>
           <form id="object-form" class="editor-form object-form">
             <fieldset class="coordinate-group span-2">
@@ -490,8 +490,8 @@
             </fieldset>
             <p class="parameter-note span-2">Open the gripper before changing the object. Position is the object center; after applying, MuJoCo lets unsupported poses settle under gravity.</p>
             <div class="sequence-form-actions span-2">
-              <button id="object-reset" class="button secondary" type="button">Restore default</button>
-              <button class="button primary" type="submit">Apply object pose</button>
+              <button id="object-reset" class="button secondary" type="button" data-manual-motion>Restore default</button>
+              <button class="button primary" type="submit" data-manual-motion>Apply object pose</button>
             </div>
           </form>
         </section>

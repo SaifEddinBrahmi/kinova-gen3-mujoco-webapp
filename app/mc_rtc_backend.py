@@ -163,7 +163,9 @@ class McRtcBackend:
         mirror = self._view.state()
         state["object"] = mirror.get("object", {})
         status = str(state.get("controller_status", ""))
-        state["object_grasped"] = status.startswith(("LIFT", "TRANSFER", "DESCEND"))
+        state["object_grasped"] = state["object"].get("enabled", True) and status.startswith(
+            ("LIFT", "TRANSFER", "DESCEND")
+        )
         state["camera_distance"] = mirror.get("camera_distance")
         state["workspace_camera"] = mirror.get("workspace_camera", {})
         state["perception_camera"] = mirror.get("perception_camera", {})
@@ -232,6 +234,10 @@ class McRtcBackend:
             pan_x=pan_x,
             pan_y=pan_y,
         )
+        return self.state()
+
+    def set_object_enabled(self, enabled: bool) -> dict[str, Any]:
+        self._view.set_object_enabled(enabled)
         return self.state()
 
     def set_object_pose(self, position: Any, quaternion: Any) -> dict[str, Any]:

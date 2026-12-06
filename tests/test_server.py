@@ -1,5 +1,6 @@
 import unittest
 import tempfile
+from http import HTTPStatus
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,7 +10,7 @@ from simulation.kinova_webapp.app.server import ApiHandler, KinovaServer
 
 
 class ServerHelpersTests(unittest.TestCase):
-    def test_builtin_home_sequence(self):
+    def test_home_sequence_and_manual_command_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             repository = Repository(Path(directory) / "store.json")
             simulator = Mock(spec=["go_home", "state", "stop"])
@@ -26,6 +27,34 @@ class ServerHelpersTests(unittest.TestCase):
             server.start_sequence(repository.get("sequences", sequence["id"]))
             server._sequence_thread.join(timeout=2)
             self.assertEqual(server.sequence_status()["status"], "completed")
+            simulator.go_home.assert_called_once()
+
+            server.start_sequence({
+                "steps": [{"type": "delay", "seconds": 2}, home_step],
+            })
+            handler = object.__new__(ApiHandler)
+            handler.server = server
+            handler._error = Mock()
+            handler._json = Mock()
+            try:
+                for method, path in (
+                    ("POST", "/api/home"),
+                    ("POST", "/api/jog/joint"),
+                    ("POST", "/api/targets/cartesian/"),
+                    ("PATCH", "/api/object"),
+                ):
+                    handler.path = path
+                    handler._dispatch(method)
+                    self.assertEqual(handler._error.call_args.args[0], HTTPStatus.CONFLICT)
+                    handler._error.reset_mock()
+                handler.path = "/api/stop"
+                handler._dispatch("POST")
+                simulator.stop.assert_called_once()
+                handler._json.assert_called_once()
+            finally:
+                server.cancel_sequence()
+                server._sequence_thread.join(timeout=2)
+            self.assertEqual(server.sequence_status()["status"], "cancelled")
             simulator.go_home.assert_called_once()
 
     def test_gripper_snapshot_does_not_capture_arm_pose(self):

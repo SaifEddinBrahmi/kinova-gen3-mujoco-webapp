@@ -67,7 +67,7 @@ async function api(path, options = {}) {
     let message = `${response.status} ${response.statusText}`;
     try {
       const detail = await response.json();
-      message = detail.detail || detail.message || message;
+      message = detail.error || detail.detail || detail.message || message;
     } catch (_) {
       // Keep the HTTP status when the server does not return JSON.
     }
@@ -87,14 +87,20 @@ function toast(message, type = "info") {
 }
 
 async function withBusy(button, operation) {
-  if (button) button.disabled = true;
+  if (button) {
+    button.dataset.pending = "true";
+    button.disabled = true;
+  }
   try {
     return await operation();
   } catch (error) {
     toast(error.message || "Request failed", "error");
     throw error;
   } finally {
-    if (button) button.disabled = false;
+    if (button) {
+      delete button.dataset.pending;
+      button.disabled = button.hasAttribute("data-manual-motion") && motionIsRunning();
+    }
   }
 }
 
@@ -284,12 +290,18 @@ function renderRobotState() {
   $("#simulation-state").textContent = stateText;
   $("#state-dot").className = `status-dot ${stateClass}`;
 
+  $$("[data-manual-motion]").forEach((control) => {
+    control.disabled = motionIsRunning() || control.dataset.pending === "true";
+  });
+  if (motionIsRunning() && $("#joint-dial-dialog").open) {
+    $("#joint-dial-dialog").close();
+  }
   const tcp = getTcp();
   $("#tcp-state").textContent = `X ${formatNumber(tcp.x, 3)}  Y ${formatNumber(tcp.y, 3)}  Z ${formatNumber(tcp.z, 3)}`;
   const joints = getJointTargets();
   const actualJoints = getActualJoints();
   $$("[data-joint-input]").forEach((element) => {
-    if (appState.editingActionId == null && document.activeElement !== element) {
+    if ($("#action-form").hidden) {
       element.value = formatNumber(displayAngle(joints[Number(element.dataset.jointInput)]), 2);
     }
   });
@@ -306,11 +318,8 @@ function renderRobotState() {
     yaw: tcpTarget.yaw,
   };
   $$("[data-axis-input]").forEach((element) => {
-    if (appState.editingActionId == null && document.activeElement !== element) {
-      const axis = element.dataset.axisInput;
-      element.value = ["x", "y", "z"].includes(axis)
-        ? formatNumber(axisMap[axis], 1)
-        : formatNumber(axisMap[axis], 1);
+    if ($("#action-form").hidden) {
+      element.value = formatNumber(axisMap[element.dataset.axisInput], 1);
     }
   });
   const gripper = appState.robot.gripper_position ?? appState.robot.gripper;
@@ -319,14 +328,19 @@ function renderRobotState() {
     ? "Current --"
     : `Current ${formatNumber(gripper, 2)}${appState.robot.object_grasped ? " · Object secured" : ""}`;
   const gripperInput = $("#gripper-input");
-  if (appState.editingActionId == null && document.activeElement !== gripperInput) {
+  if ($("#action-form").hidden) {
     gripperInput.value = formatNumber(appState.robot.gripper_target ?? gripper, 2);
   }
   const gripperSlider = $("#gripper-slider");
-  if (gripperSlider && appState.editingActionId == null && document.activeElement !== gripperSlider) {
+  if ($("#action-form").hidden) {
     gripperSlider.value = String(readNumber(appState.robot.gripper_target ?? gripper, 0));
   }
   const object = appState.robot.object || {};
+  const objectToggle = $("#object-toggle");
+  objectToggle.textContent = object.enabled === false ? "Activate object" : "Deactivate object";
+  objectToggle.disabled = motionIsRunning() || object.enabled == null || objectToggle.dataset.pending === "true";
+  $("#object-form").inert = motionIsRunning();
+  $("#object-form").hidden = object.enabled === false;
   const objectValues = {
     x: object.x,
     y: object.y,
@@ -336,7 +350,7 @@ function renderRobotState() {
     yaw: object.yaw,
   };
   $$('[data-object-input]').forEach((input) => {
-    if (document.activeElement !== input && objectValues[input.dataset.objectInput] != null) {
+    if (!input.dataset.dirty && document.activeElement !== input && objectValues[input.dataset.objectInput] != null) {
       input.value = formatNumber(objectValues[input.dataset.objectInput], 3);
     }
   });
@@ -383,7 +397,7 @@ function buildJogControls() {
     <div class="joint-row">
       <span class="joint-name">Joint ${index + 1}</span>
       <div class="joint-values">
-        <label class="pose-value"><span class="sr-only">Joint ${index + 1} target angle</span><input type="number" min="0" max="360" step="0.1" data-joint-input="${index}" aria-label="Joint ${index + 1} target in degrees"><span>°</span></label>
+        <label class="pose-value"><span class="sr-only">Joint ${index + 1} target angle</span><input type="number" min="0" max="360" step="any" data-joint-input="${index}" aria-label="Joint ${index + 1} target in degrees"><span>°</span></label>
         <span class="joint-actual" data-joint-actual="${index}">Actual --</span>
       </div>
       <button class="button secondary step-button" type="button" aria-label="Decrease joint ${index + 1}" data-joint="${index}" data-direction="-1">−</button>
@@ -395,7 +409,7 @@ function buildJogControls() {
   $("#cartesian-list").innerHTML = axes.map(([label, axis]) => `
     <div class="axis-row">
       <span class="axis-label">${label}</span>
-      <label class="pose-value"><span class="sr-only">${label} target</span><input type="number" step="1" data-axis-input="${axis}" aria-label="${label} target"><span>${["x", "y", "z"].includes(axis) ? "mm" : "°"}</span></label>
+      <label class="pose-value"><span class="sr-only">${label} target</span><input type="number" step="any" data-axis-input="${axis}" aria-label="${label} target"><span>${["x", "y", "z"].includes(axis) ? "mm" : "°"}</span></label>
       <button class="button secondary step-button" type="button" aria-label="Decrease ${label}" data-axis="${axis}" data-direction="-1">−</button>
       <button class="button secondary step-button" type="button" aria-label="Increase ${label}" data-axis="${axis}" data-direction="1">+</button>
     </div>`).join("");
@@ -846,7 +860,7 @@ function renderCalibration() {
   const compute = $("#calibration-compute");
   const validate = $("#calibration-validate");
   const apply = $("#calibration-apply");
-  if (move) move.disabled = !candidate || state.status === "moving";
+  if (move) move.disabled = motionIsRunning() || !candidate || state.status === "moving" || move.dataset.pending === "true";
   if (next) next.disabled = state.status === "moving";
   if (capture) {
     const alreadyCaptured = state.readiness?.already_captured === true;
@@ -1203,50 +1217,16 @@ function setupVision() {
   }).catch(() => {}));
 }
 
-async function jogJoint(button) {
-  if (appState.editingActionId != null) {
-    const input = $(`[data-joint-input="${button.dataset.joint}"]`);
-    input.value = formatNumber(
-      (readNumber(input.value) + Number(button.dataset.direction) + 360) % 360,
-      2,
-    );
-    return;
+function stepActionDraft(button) {
+  const joint = button.dataset.joint;
+  const direction = Number(button.dataset.direction);
+  if (joint != null) {
+    const input = $(`[data-joint-input="${joint}"]`);
+    input.value = formatNumber(displayAngle(readNumber(input.value) + direction), 2);
+  } else {
+    const input = $(`[data-axis-input="${button.dataset.axis}"]`);
+    input.value = formatNumber(readNumber(input.value) + direction, 1);
   }
-  await withBusy(button, () => api("/api/jog/joint", {
-    method: "POST",
-    body: { joint: Number(button.dataset.joint), delta_deg: Number(button.dataset.direction) },
-  }));
-  await refreshState();
-}
-
-async function jogCartesian(button) {
-  const axis = button.dataset.axis;
-  if (appState.editingActionId != null) {
-    const input = $(`[data-axis-input="${axis}"]`);
-    input.value = formatNumber(
-      readNumber(input.value) + Number(button.dataset.direction),
-      1,
-    );
-    return;
-  }
-  const step = ["roll", "pitch", "yaw"].includes(axis) ? 1 : 0.001;
-  await withBusy(button, () => api("/api/jog/cartesian", {
-    method: "POST",
-    body: { axis, delta: step * Number(button.dataset.direction) },
-  }));
-  await refreshState();
-}
-
-async function setJointValue(input) {
-  if (appState.editingActionId != null) return;
-  const targets = getJointTargets();
-  const index = Number(input.dataset.jointInput);
-  targets[index] = internalJointAngle(index, readNumber(input.value, displayAngle(targets[index])));
-  await api("/api/targets/joints", {
-    method: "POST",
-    body: { joints: targets.map((value) => value * Math.PI / 180) },
-  });
-  await refreshState();
 }
 
 function setDialValue(value) {
@@ -1269,8 +1249,9 @@ function updateDialFromPointer(event) {
 }
 
 function openJointDial(index) {
+  if (motionIsRunning()) return;
   const dialog = $("#joint-dial-dialog");
-  const target = displayAngle(getJointTargets()[index]);
+  const target = readNumber($(`[data-joint-input="${index}"]`).value, displayAngle(getJointTargets()[index]));
   const limit = jointLimit(index);
   appState.jointDial.index = index;
   $("#joint-dial-title").textContent = `Joint ${index + 1} target`;
@@ -1288,12 +1269,11 @@ function openJointDial(index) {
   dialog.showModal();
 }
 
-async function applyJointDial(button) {
+function applyJointDial() {
   const index = appState.jointDial.index;
   if (index == null) return;
   const input = $(`[data-joint-input="${index}"]`);
   input.value = formatNumber(appState.jointDial.value, 2);
-  await withBusy(button, () => setJointValue(input));
   $("#joint-dial-dialog").close();
 }
 
@@ -1305,9 +1285,7 @@ function setupJointDial() {
     if (button) openJointDial(Number(button.dataset.jointDial));
   });
   $("#joint-dial-close").addEventListener("click", () => dialog.close());
-  $("#joint-dial-apply").addEventListener("click", (event) => {
-    applyJointDial(event.currentTarget).catch((error) => toast(error.message, "error"));
-  });
+  $("#joint-dial-apply").addEventListener("click", applyJointDial);
   $$('[data-dial-step]').forEach((button) => button.addEventListener("click", () => {
     setDialValue(appState.jointDial.value + Number(button.dataset.dialStep));
   }));
@@ -1354,49 +1332,14 @@ function quaternionToEulerDegrees(quaternion = [1, 0, 0, 0]) {
   return [roll, pitch, yaw].map((value) => value * 180 / Math.PI);
 }
 
-async function applyCartesianPose(button) {
-  const value = (axis) => readNumber($(`[data-axis-input="${axis}"]`).value);
-  await withBusy(button, () => api("/api/targets/cartesian", {
-    method: "POST",
-    body: {
-      position: [value("x") / 1000, value("y") / 1000, value("z") / 1000],
-      quaternion: eulerDegreesToQuaternion(
-        value("roll"), value("pitch"), value("yaw")
-      ),
-    },
-  }));
-  await refreshState();
-}
-
-async function setGripperValue(target, button = null) {
-  const value = readNumber(target, NaN);
-  if (!Number.isFinite(value) || value < 0 || value > 1) {
-    throw new Error("Gripper target must be between 0 and 1");
-  }
-  if (appState.editingActionId != null) {
-    $("#gripper-input").value = value.toFixed(2);
-    $("#gripper-slider").value = String(value);
-    return;
-  }
-  await withBusy(button, () => api("/api/gripper", {
-    method: "POST",
-    body: { position: value },
-  }));
-  await refreshState();
-}
-
-function setupJog() {
+function setupActionDraftControls() {
   $("#joint-list").addEventListener("click", (event) => {
     const button = event.target.closest("[data-joint]");
-    if (button) jogJoint(button).catch(() => {});
+    if (button) stepActionDraft(button);
   });
   $("#cartesian-list").addEventListener("click", (event) => {
     const button = event.target.closest("[data-axis]");
-    if (button) jogCartesian(button).catch(() => {});
-  });
-  $("#joint-list").addEventListener("change", (event) => {
-    const input = event.target.closest("[data-joint-input]");
-    if (input) withBusy(input, () => setJointValue(input)).catch(() => {});
+    if (button) stepActionDraft(button);
   });
   $("#joint-list").addEventListener("keydown", (event) => {
     if (event.key === "Enter" && event.target.matches("[data-joint-input]")) {
@@ -1404,20 +1347,17 @@ function setupJog() {
       event.target.blur();
     }
   });
-  $("#apply-cartesian-button").addEventListener("click", (event) => {
-    applyCartesianPose(event.currentTarget).catch(() => {});
-  });
   $$("[data-gripper]").forEach((button) => button.addEventListener("click", () => {
-    setGripperValue(Number(button.dataset.gripper), button).catch((error) => toast(error.message, "error"));
+    $("#gripper-input").value = Number(button.dataset.gripper).toFixed(2);
+    $("#gripper-slider").value = button.dataset.gripper;
   }));
   $("#gripper-input").addEventListener("change", (event) => {
-    setGripperValue(event.target.value, event.target).catch((error) => toast(error.message, "error"));
+    if (event.target.value !== "" && event.target.validity.valid) {
+      $("#gripper-slider").value = event.target.value;
+    }
   });
   $("#gripper-slider").addEventListener("input", (event) => {
     $("#gripper-input").value = Number(event.target.value).toFixed(2);
-  });
-  $("#gripper-slider").addEventListener("change", (event) => {
-    setGripperValue(event.target.value, event.target).catch((error) => toast(error.message, "error"));
   });
   $("#gripper-input").addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
@@ -1439,23 +1379,21 @@ function setupJog() {
     window.clearTimeout(holdDelay);
     window.clearInterval(holdTimer);
   };
-  const repeatJog = (button) => {
-    const run = () => button.dataset.joint != null ? jogJoint(button) : jogCartesian(button);
-    const speed = readNumber($("#speed-slider").value, 50);
-    const interval = Math.round(360 - speed * 2.8);
+  const repeatDraftStep = (button) => {
+    stopHold();
+    const step = () => stepActionDraft(button);
     holdDelay = window.setTimeout(() => {
-      run().catch(() => {});
-      holdTimer = window.setInterval(() => {
-        if (!button.disabled) run().catch(() => {});
-      }, interval);
+      step();
+      holdTimer = window.setInterval(step, 160);
     }, 450);
   };
-  $$(".step-button").forEach((button) => {
-    button.addEventListener("pointerdown", () => repeatJog(button));
+  $$("[data-joint], [data-axis]").forEach((button) => {
+    button.addEventListener("pointerdown", () => repeatDraftStep(button));
     button.addEventListener("pointerup", stopHold);
     button.addEventListener("pointercancel", stopHold);
     button.addEventListener("pointerleave", stopHold);
   });
+  window.addEventListener("blur", stopHold);
 }
 
 function actionLabel(action) {
@@ -1511,13 +1449,19 @@ function actionEditorPayload() {
     type,
     duration: appState.editingAction?.duration ?? 2,
   };
+  const draftValue = (input) => {
+    if (!Number.isFinite(input.valueAsNumber) || !input.validity.valid) {
+      throw new Error(`Enter a valid value for ${input.getAttribute("aria-label")}`);
+    }
+    return input.valueAsNumber;
+  };
   if (type === "joint") {
     payload.joints = $$('[data-joint-input]').map((input) => {
       const index = Number(input.dataset.jointInput);
-      return internalJointAngle(index, readNumber(input.value)) * Math.PI / 180;
+      return internalJointAngle(index, draftValue(input)) * Math.PI / 180;
     });
   } else if (type === "cartesian") {
-    const value = (axis) => readNumber($(`[data-axis-input="${axis}"]`).value);
+    const value = (axis) => draftValue($(`[data-axis-input="${axis}"]`));
     payload.position = [value("x") / 1000, value("y") / 1000, value("z") / 1000];
     payload.quaternion = eulerDegreesToQuaternion(
       value("roll"), value("pitch"), value("yaw"),
@@ -1547,38 +1491,34 @@ function actionEditorPayload() {
     payload.open = open;
     payload.close = close;
   } else {
-    const gripper = readNumber($("#gripper-input").value, NaN);
-    if (!Number.isFinite(gripper) || gripper < 0 || gripper > 1) {
-      throw new Error("Gripper target must be between 0 and 1");
-    }
-    payload.gripper = gripper;
+    payload.gripper = draftValue($("#gripper-input"));
   }
   return payload;
 }
 
-async function previewActionEditor(button) {
+async function testActionMotion() {
   const action = actionEditorPayload();
   if (action.type === "pick_place") {
     throw new Error("Save the pick-and-place action, then run it from the Actions list");
   }
   if (action.type === "joint") {
-    await withBusy(button, () => api("/api/targets/joints", {
+    await api("/api/targets/joints", {
       method: "POST",
       body: { joints: action.joints },
-    }));
+    });
   } else if (action.type === "cartesian") {
-    await withBusy(button, () => api("/api/targets/cartesian", {
+    await api("/api/targets/cartesian", {
       method: "POST",
       body: { position: action.position, quaternion: action.quaternion },
-    }));
+    });
   } else {
-    await withBusy(button, () => api("/api/gripper", {
+    await api("/api/gripper", {
       method: "POST",
       body: { target: action.gripper },
-    }));
+    });
   }
   await refreshState();
-  toast("Preview target applied");
+  toast("Test motion command sent");
 }
 
 function renderActions() {
@@ -1634,9 +1574,10 @@ function openActionEditor(type) {
   $("#action-pick-place-editor").hidden = !pickPlace;
   $("#action-editor-preview").hidden = pickPlace;
   $("#actions-library").hidden = true;
-  form.hidden = false;
   $("button[type='submit']", form).textContent = "Save action";
+  form.hidden = true;
   renderRobotState();
+  form.hidden = false;
   window.setTimeout(() => form.elements.name.focus(), 0);
 }
 
@@ -1734,7 +1675,7 @@ function setupActionEditor() {
   $("#action-editor-close").addEventListener("click", closeActionEditor);
   $("#action-editor-cancel").addEventListener("click", closeActionEditor);
   $("#action-editor-preview").addEventListener("click", (event) => {
-    previewActionEditor(event.currentTarget).catch(() => {});
+    withBusy(event.currentTarget, testActionMotion).catch(() => {});
   });
 
   const fileInput = $("#action-import-file");
@@ -2094,6 +2035,23 @@ function setupResourceForms() {
   $("#sequence-editor-back").addEventListener("click", closeSequenceEditor);
   $("#sequence-edit-cancel").addEventListener("click", closeSequenceEditor);
 
+  const objectInputs = $$("[data-object-input]");
+  const clearObjectDraft = () => {
+    objectInputs.forEach((input) => { delete input.dataset.dirty; });
+  };
+  objectInputs.forEach((input) => {
+    input.addEventListener("input", () => { input.dataset.dirty = "true"; });
+  });
+  $("#object-toggle").addEventListener("click", (event) => {
+    const enabled = appState.robot.object?.enabled === false;
+    withBusy(event.currentTarget, async () => {
+      await api("/api/object", { method: "PATCH", body: { enabled } });
+      clearObjectDraft();
+      await refreshState({ silent: false });
+      toast(enabled ? "Object activated" : "Object deactivated");
+    }).catch(() => {});
+  });
+
   $("#object-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -2108,6 +2066,7 @@ function setupResourceForms() {
           ),
         },
       });
+      clearObjectDraft();
       await refreshState({ silent: false });
       toast("Object pose applied");
     }).catch(() => {});
@@ -2116,6 +2075,7 @@ function setupResourceForms() {
   $("#object-reset").addEventListener("click", (event) => {
     withBusy(event.currentTarget, async () => {
       await api("/api/object/reset", { method: "POST" });
+      clearObjectDraft();
       await refreshState({ silent: false });
       toast("Default object pose restored");
     }).catch(() => {});
@@ -2343,8 +2303,6 @@ function setupGlobalCommands() {
     toast("Returning to home position");
   }).catch(() => {}));
   $("#reset-button").addEventListener("click", (event) => withBusy(event.currentTarget, async () => {
-    if (motionIsRunning() && !window.confirm("A sequence is running. Cancel it and reset the simulation?")) return;
-    if (motionIsRunning()) await api("/api/cancel", { method: "POST" });
     await api("/api/reset", { method: "POST" });
     await refreshState({ silent: false });
     toast("Simulation reset");
@@ -2371,7 +2329,7 @@ async function initialize() {
   setupCalibration();
   setupCodeLab();
   setupCodeLabIntegration();
-  setupJog();
+  setupActionDraftControls();
   setupJointDial();
   setupActionEditor();
   setupResourceForms();

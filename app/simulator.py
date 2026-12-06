@@ -286,6 +286,13 @@ class Simulator:
         self._gripper_signs = np.array([sign for _, sign in GRIPPER_JOINTS])
         self._object_body = self._id(mujoco.mjtObj.mjOBJ_BODY, "tp_object")
         self._object_geom = self._id(mujoco.mjtObj.mjOBJ_GEOM, "tp_object_collision")
+        self._object_geoms = np.flatnonzero(self.model.geom_bodyid == self._object_body)
+        self._object_sites = np.flatnonzero(self.model.site_bodyid == self._object_body)
+        self._object_geom_alpha = self.model.geom_rgba[self._object_geoms, 3].copy()
+        self._object_site_alpha = self.model.site_rgba[self._object_sites, 3].copy()
+        self._object_contype = self.model.geom_contype[self._object_geoms].copy()
+        self._object_conaffinity = self.model.geom_conaffinity[self._object_geoms].copy()
+        self._object_enabled = True
         self._finger_pad_geoms = {
             self._id(mujoco.mjtObj.mjOBJ_GEOM, "left_finger_pad"),
             self._id(mujoco.mjtObj.mjOBJ_GEOM, "right_finger_pad"),
@@ -495,6 +502,9 @@ class Simulator:
         self.data.qvel[self._dofs] = 0.0
         self.data.qpos[self._gripper_qposes] = gripper_position
         self.data.qvel[self._gripper_dofs] = 0.0
+        if not self._object_enabled:
+            self.data.qpos[self._object_qpos : self._object_qpos + 7] = self._inactive_object_pose
+            self.data.qvel[self._object_dof : self._object_dof + 6] = 0.0
         mujoco.mj_forward(self.model, self.data)
         if self._object_grasped:
             self._place_grasped_object_locked()
@@ -502,6 +512,8 @@ class Simulator:
 
     def _update_grasp_locked(self) -> None:
         """Latch a well-centered object and release it as the fingers open."""
+        if not self._object_enabled:
+            return
         if self._object_grasped:
             if (
                 self._gripper_target < RELEASE_TARGET
@@ -1413,6 +1425,7 @@ class Simulator:
                 "gripper_target": self._gripper_target,
                 "object_grasped": self._object_grasped,
                 "object": {
+                    "enabled": self._object_enabled,
                     "position": object_position.tolist(),
                     "quaternion": _matrix_to_quaternion(object_matrix).tolist(),
                     "x": float(object_position[0]),
@@ -1554,7 +1567,7 @@ class Simulator:
                 self.data.qpos[self._gripper_qposes] = gripper_position
                 self.data.qvel[self._gripper_dofs] = 0.0
             mujoco.mj_forward(self.model, self.data)
-            if object_grasped is True and not self._object_grasped:
+            if self._object_enabled and object_grasped is True and not self._object_grasped:
                 tcp_position, tcp_matrix = self._tcp_pose_locked()
                 object_position = self.data.xpos[self._object_body].copy()
                 object_matrix = self.data.xmat[self._object_body].reshape(3, 3).copy()
@@ -1585,6 +1598,7 @@ class Simulator:
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
+            self._set_object_enabled_locked(True)
             self._initialize_home()
             self._stopped = False
             self._last_error = None
@@ -1674,6 +1688,38 @@ class Simulator:
             self._stopped = False
         return self.state()
 
+    def _set_object_enabled_locked(self, enabled: bool) -> None:
+        if enabled == self._object_enabled:
+            return
+        if not enabled:
+            self._inactive_object_pose = self.data.qpos[
+                self._object_qpos : self._object_qpos + 7
+            ].copy()
+        self._object_enabled = enabled
+        self._object_grasped = False
+        self.model.geom_rgba[self._object_geoms, 3] = self._object_geom_alpha if enabled else 0
+        self.model.site_rgba[self._object_sites, 3] = self._object_site_alpha if enabled else 0
+        self.model.geom_contype[self._object_geoms] = self._object_contype if enabled else 0
+        self.model.geom_conaffinity[self._object_geoms] = self._object_conaffinity if enabled else 0
+        self.data.qvel[self._object_dof : self._object_dof + 6] = 0.0
+        self._sensor_last_render_at = 0.0
+        if self._perception_enabled:
+            self._sensor_frames = {view: None for view in SENSOR_VIEWS}
+            self._perception = {
+                "ready": False,
+                "detected": False,
+                "error": "sensor frame is not ready",
+                "config": dict(self._perception_config),
+            }
+
+    def set_object_enabled(self, enabled: bool) -> dict[str, Any]:
+        if not isinstance(enabled, bool):
+            raise MotionRejected("object enabled must be true or false")
+        with self._lock:
+            self._set_object_enabled_locked(enabled)
+            mujoco.mj_forward(self.model, self.data)
+            return self.state()
+
     def set_object_pose(
         self,
         position: Iterable[float],
@@ -1692,6 +1738,8 @@ class Simulator:
         if not (0.03 <= target_position[2] <= 1.0):
             raise MotionRejected("object Z must be between 0.03 and 1.0 m")
         with self._lock:
+            if not self._object_enabled:
+                raise MotionRejected("activate the teaching object before moving it")
             if self._object_grasped:
                 raise MotionRejected("open the gripper before moving the object manually")
             self.data.qpos[self._object_qpos : self._object_qpos + 3] = target_position
@@ -1702,6 +1750,8 @@ class Simulator:
 
     def reset_object(self) -> dict[str, Any]:
         with self._lock:
+            if not self._object_enabled:
+                raise MotionRejected("activate the teaching object before restoring its pose")
             self._object_grasped = False
             self.data.qpos[
                 self._object_qpos : self._object_qpos + 7
@@ -1848,7 +1898,10 @@ class Simulator:
             sample_quaternion = _slerp_quaternion(
                 start_quaternion, end_quaternion, progress
             )
-            self.set_cartesian_target(sample_position, sample_quaternion)
+            with self._lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                self.set_cartesian_target(sample_position, sample_quaternion)
             deadline = started + index * float(duration) / sample_count
             wait = max(0.0, deadline - time.monotonic())
             if cancel_event is not None:
