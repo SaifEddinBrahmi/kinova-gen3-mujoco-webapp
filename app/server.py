@@ -30,7 +30,8 @@ JSON API (all request bodies and successful non-frame responses are JSON):
 
   GET|POST /api/sequences                  -> {items:[sequence]} | sequence
        Sequence schema: {name,steps:[{type:"action",action_id:id},
-       {type:"delay",seconds:1.0},...]}.
+       {type:"delay",seconds:1.0},...]}. In kinematic mode, use
+       action_id "__home__" for the built-in Home step.
   GET|PUT|PATCH|DELETE /api/sequences/{id} -> sequence
   POST /api/sequences/{id}/run|execute     -> {started:id}
   POST /api/cancel                         -> cancel sequence and hold
@@ -65,11 +66,11 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 try:  # Support both `python server.py` and package-style imports.
-    from .repository import KINDS, Repository, RepositoryError
+    from .repository import HOME_ACTION_ID, KINDS, Repository, RepositoryError
     from .mc_rtc_backend import McRtcBackend, McRtcBridgeError
     from .simulator import MotionRejected, Simulator
 except ImportError:
-    from repository import KINDS, Repository, RepositoryError
+    from repository import HOME_ACTION_ID, KINDS, Repository, RepositoryError
     from mc_rtc_backend import McRtcBackend, McRtcBridgeError
     from simulator import MotionRejected, Simulator
 
@@ -499,13 +500,17 @@ class KinovaServer(ThreadingHTTPServer):
     def start_sequence(self, sequence: dict[str, Any]) -> None:
         if self._sequence_thread and self._sequence_thread.is_alive():
             raise MotionRejected("another sequence is already running")
-        self._sequence_cancel.clear()
-        self._sequence_status = "running"
-        self._sequence_error = None
         steps = sequence.get("steps") or [
             {"type": "action", "action_id": action_id}
             for action_id in sequence.get("action_ids", [])
         ]
+        if getattr(self.simulator, "backend_name", "kinematic") == "mc_rtc" and any(
+            step.get("action_id") == HOME_ACTION_ID for step in steps
+        ):
+            raise MotionRejected("the built-in Home sequence step is available in kinematic mode")
+        self._sequence_cancel.clear()
+        self._sequence_status = "running"
+        self._sequence_error = None
         self._sequence_id = str(sequence.get("id", "")) or None
         self._sequence_name = str(sequence.get("name", "")) or None
         self._sequence_current_step = 0
@@ -530,7 +535,8 @@ class KinovaServer(ThreadingHTTPServer):
                             self._sequence_status = "cancelled"
                             return
                         continue
-                    action = self.repository.get("actions", step["action_id"])
+                    action_id = step["action_id"]
+                    action = {} if action_id == HOME_ACTION_ID else self.repository.get("actions", action_id)
                     if action.get("type") == "cartesian" and action.get("smooth"):
                         completed = self.simulator.follow_cartesian_curve(
                             action["position"],
@@ -543,8 +549,12 @@ class KinovaServer(ThreadingHTTPServer):
                             self._sequence_status = "cancelled"
                             return
                     else:
-                        self.simulator.execute_action(action)
-                    deadline = time.monotonic() + float(action.get("duration", 2.0)) + 6.0
+                        if action_id == HOME_ACTION_ID:
+                            self.simulator.go_home()
+                        else:
+                            self.simulator.execute_action(action)
+                    timeout = 90.0 if action_id == HOME_ACTION_ID else float(action.get("duration", 2.0)) + 6.0
+                    deadline = time.monotonic() + timeout
                     while time.monotonic() < deadline:
                         if self._sequence_cancel.is_set():
                             self._sequence_status = "cancelled"

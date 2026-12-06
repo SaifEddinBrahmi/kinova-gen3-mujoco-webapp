@@ -2,11 +2,32 @@ import unittest
 import tempfile
 from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import Mock, patch
 
+from simulation.kinova_webapp.app.repository import HOME_ACTION_ID, Repository
 from simulation.kinova_webapp.app.server import ApiHandler, KinovaServer
 
 
 class ServerHelpersTests(unittest.TestCase):
+    def test_builtin_home_sequence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Repository(Path(directory) / "store.json")
+            simulator = Mock(spec=["go_home", "state", "stop"])
+            simulator.state.return_value = {
+                "joints": [0.0] * 7,
+                "joint_targets": [0.0] * 7,
+                "gripper": 0.0,
+                "gripper_target": 0.0,
+            }
+            with patch("http.server.ThreadingHTTPServer.__init__", return_value=None):
+                server = KinovaServer(("127.0.0.1", 0), repository, simulator)
+            home_step = {"type": "action", "action_id": HOME_ACTION_ID}
+            sequence = repository.create("sequences", {"name": "Home", "steps": [home_step]})
+            server.start_sequence(repository.get("sequences", sequence["id"]))
+            server._sequence_thread.join(timeout=2)
+            self.assertEqual(server.sequence_status()["status"], "completed")
+            simulator.go_home.assert_called_once()
+
     def test_gripper_snapshot_does_not_capture_arm_pose(self):
         handler = object.__new__(ApiHandler)
         handler.server = SimpleNamespace(

@@ -1,5 +1,7 @@
 "use strict";
 
+const HOME_ACTION = { id: "__home__", name: "Home", type: "joint" };
+
 const appState = {
   robot: {},
   actions: [],
@@ -344,7 +346,7 @@ function renderRobotState() {
   updateVisionChallengeState();
   if (appState.lastBackend !== appState.robot.backend) {
     appState.lastBackend = appState.robot.backend;
-    renderSequenceSteps();
+    renderActions();
     renderSequences();
   }
 }
@@ -1581,7 +1583,7 @@ async function previewActionEditor(button) {
 
 function renderActions() {
   const list = $("#actions-list");
-  const home = { id: "__home__", name: "Home", type: "joint" };
+  const home = HOME_ACTION;
   const query = appState.actionQuery.trim().toLowerCase();
   const actions = [home, ...appState.actions].filter((action) => {
     const typeMatch = appState.actionType === "all" || action.type === appState.actionType;
@@ -1779,12 +1781,15 @@ function setupActionEditor() {
 
 function renderActionPicker() {
   const picker = $("#sequence-action-picker");
-  if (!appState.actions.length) {
+  const actions = appState.robot.backend === "mc_rtc"
+    ? appState.actions
+    : [HOME_ACTION, ...appState.actions];
+  if (!actions.length) {
     picker.innerHTML = '<div class="empty-state">Save an action first</div>';
     renderSequenceSteps();
     return;
   }
-  picker.innerHTML = appState.actions.map((action) => {
+  picker.innerHTML = actions.map((action) => {
     const id = String(action.id);
     const compatibility = actionCompatibility(action);
     return `<div class="sequence-source-item">
@@ -1800,14 +1805,18 @@ function sequenceStepKey() {
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+function findSequenceAction(id) {
+  return id === HOME_ACTION.id
+    ? HOME_ACTION
+    : appState.actions.find((action) => String(action.id) === String(id));
+}
+
 function sequenceCompatibility(steps) {
   const actionSteps = steps.filter((step) => step.type === "action");
   if (!actionSteps.length) {
-    return { valid: false, level: "warning", title: "No motion actions", detail: "Add at least one saved action." };
+    return { valid: false, level: "warning", title: "No motion actions", detail: "Add at least one action." };
   }
-  const actions = actionSteps.map((step) => appState.actions.find(
-    (action) => String(action.id) === String(step.action_id),
-  ));
+  const actions = actionSteps.map((step) => findSequenceAction(step.action_id));
   if (actions.some((action) => !action)) {
     return { valid: false, level: "error", title: "Missing action", detail: "Remove the missing step or restore its saved action." };
   }
@@ -1818,6 +1827,9 @@ function sequenceCompatibility(steps) {
     return { valid: true, level: "ready", title: "Sequence ready", detail: `${actionSteps.length} motion action${actionSteps.length === 1 ? "" : "s"} in kinematic mode.` };
   }
 
+  if (actions.includes(HOME_ACTION)) {
+    return { valid: false, level: "error", title: "Home requires kinematic mode", detail: "The built-in Home step is available in kinematic mode." };
+  }
   const types = actions.map((action) => action.type);
   if (types.includes("pick_place") && types.some((type) => type !== "pick_place")) {
     return { valid: false, level: "error", title: "QP mode conflict", detail: "Pick & Place is atomic and cannot be combined with other motion actions." };
@@ -1856,7 +1868,7 @@ function renderSequenceSteps() {
   }
   list.innerHTML = appState.sequenceSteps.map((step, index) => {
     const action = step.type === "action"
-      ? appState.actions.find((item) => String(item.id) === String(step.action_id))
+      ? findSequenceAction(step.action_id)
       : null;
     const label = step.type === "delay"
       ? `Delay ${formatNumber(step.seconds, 1)} s`
@@ -2325,6 +2337,11 @@ function setupResourceEvents() {
 }
 
 function setupGlobalCommands() {
+  $("#home-button").addEventListener("click", (event) => withBusy(event.currentTarget, async () => {
+    await api("/api/home", { method: "POST" });
+    await refreshState({ silent: false });
+    toast("Returning to home position");
+  }).catch(() => {}));
   $("#reset-button").addEventListener("click", (event) => withBusy(event.currentTarget, async () => {
     if (motionIsRunning() && !window.confirm("A sequence is running. Cancel it and reset the simulation?")) return;
     if (motionIsRunning()) await api("/api/cancel", { method: "POST" });

@@ -13,6 +13,7 @@ from typing import Any, Iterable
 
 
 KINDS = ("actions", "sequences", "zones")
+HOME_ACTION_ID = "__home__"
 
 
 class RepositoryError(ValueError):
@@ -410,6 +411,7 @@ class Repository:
     def _validate_references(self, kind: str, item: dict[str, Any]) -> None:
         if kind == "sequences":
             known = {action["id"] for action in self._data["actions"]}
+            known.add(HOME_ACTION_ID)
             missing = [value for value in item["action_ids"] if value not in known]
             if missing:
                 raise RepositoryError(f"unknown action ids: {', '.join(missing)}")
