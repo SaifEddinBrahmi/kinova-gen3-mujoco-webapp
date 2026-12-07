@@ -13,7 +13,9 @@ simulation/kinova_webapp/run.sh \
   --instance student01
 ```
 
-The launcher prints the URL. The default numbered port is `8101` for
+Share the printed `Student URL`. The launcher prefers the server's Wi-Fi
+address. Set `KINOVA_SIM_PUBLIC_HOST` before launching if students use a
+different network address. The default numbered port is `8101` for
 `student01`, `8102` for `student02`, and so on. Each instance has its own state
 file under `var/instances/`.
 

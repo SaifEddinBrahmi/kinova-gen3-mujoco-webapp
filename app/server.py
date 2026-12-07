@@ -669,7 +669,10 @@ def main() -> int:
 
     signal.signal(signal.SIGINT, stop_server)
     signal.signal(signal.SIGTERM, stop_server)
-    print(f"Kinova web app: http://{args.host}:{args.port}")
+    if args.host == "0.0.0.0":
+        print(f"Listening on all interfaces (port {server.server_port})")
+    else:
+        print(f"Kinova web app: http://{args.host}:{server.server_port}/")
     try:
         server.serve_forever()
     finally:
