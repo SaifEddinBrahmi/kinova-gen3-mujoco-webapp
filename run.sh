@@ -35,7 +35,40 @@ Examples:
 The mc_rtc backend starts mc_mujoco automatically. For the two-terminal
 debugging workflow, start scripts/run_mc_rtc_sim.sh separately and add
 --external-mc-rtc here.
+
+On a wildcard bind, the displayed student URL prefers an active Wi-Fi IPv4
+address. Set KINOVA_SIM_PUBLIC_HOST to display a different classroom address.
 EOF
+}
+
+student_host() {
+  if [[ -n "${KINOVA_SIM_PUBLIC_HOST:-}" ]]; then
+    printf '%s\n' "$KINOVA_SIM_PUBLIC_HOST"
+    return
+  fi
+  if ! command -v ip >/dev/null 2>&1; then
+    return
+  fi
+
+  local default_device interface address routed_address="" wired_address=""
+  default_device="$(ip -4 route show default 2>/dev/null | awk '
+    !found { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); found = 1; break } }
+  ' || true)"
+  while read -r _ interface _ address _; do
+    interface="${interface%%@*}"
+    address="${address%%/*}"
+    if [[ -d "/sys/class/net/$interface/wireless" || -e "/sys/class/net/$interface/phy80211" ]]; then
+      printf '%s\n' "$address"
+      return
+    fi
+    if [[ "$interface" == "$default_device" && -z "$routed_address" ]]; then
+      routed_address="$address"
+    fi
+    if [[ -z "$wired_address" && -e "/sys/class/net/$interface/device" ]]; then
+      wired_address="$address"
+    fi
+  done < <(ip -o -4 addr show up scope global 2>/dev/null || true)
+  printf '%s\n' "${routed_address:-$wired_address}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -183,16 +216,19 @@ if [[ -n "$INSTANCE" ]]; then
   SERVER_ARGS+=(--data "${KINOVA_SIM_DATA:-${INSTANCE_DATA_DIR}/${INSTANCE}.json}")
 fi
 
-if [[ "$HOST" == "0.0.0.0" ]]; then
-  DISPLAY_HOST="${KINOVA_SIM_PUBLIC_HOST:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
-  DISPLAY_HOST="${DISPLAY_HOST:-ROBOT_PC_IP}"
-else
-  DISPLAY_HOST="$HOST"
-fi
-
 if [[ -n "$INSTANCE" ]]; then
   printf 'Instance: %s\n' "$INSTANCE"
-  printf 'URL: http://%s:%s\n' "$DISPLAY_HOST" "$PORT"
+fi
+
+if [[ "$HOST" == "0.0.0.0" ]]; then
+  DISPLAY_HOST="$(student_host)"
+  if [[ -n "$DISPLAY_HOST" ]]; then
+    printf 'Student URL: http://%s:%s/\n' "$DISPLAY_HOST" "$PORT"
+  else
+    printf 'Student URL unavailable. Set KINOVA_SIM_PUBLIC_HOST to the classroom address.\n' >&2
+  fi
+elif [[ -n "$INSTANCE" ]]; then
+  printf 'URL: http://%s:%s/\n' "$HOST" "$PORT"
 fi
 
 if [[ "$BACKEND" != "mc_rtc" || "$EXTERNAL_MC_RTC" == "1" ]]; then
@@ -262,7 +298,7 @@ if [[ "$ready" != "1" ]]; then
   exit 1
 fi
 
-printf 'mc_rtc QP controller is ready. Starting web interface on http://%s:%s\n' "$HOST" "$PORT"
+printf 'mc_rtc QP controller is ready. Starting web listener on %s:%s\n' "$HOST" "$PORT"
 "$PYTHON_BIN" "${SERVER_ARGS[@]}" &
 SERVER_PID=$!
 

@@ -155,7 +155,7 @@ The launcher prints the URL, for example:
 
 ```text
 Instance: student01
-URL: http://ROBOT_PC_IP:8101
+Student URL: http://ROBOT_PC_IP:8101/
 ```
 
 Run the command once per student. Use `student02`, `student03`, and so on.

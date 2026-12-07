@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
 from simulation.kinova_webapp.app.repository import Repository
@@ -30,6 +31,7 @@ class SimulatorTests(unittest.TestCase):
         cls.temporary.cleanup()
 
     def setUp(self):
+        self.simulator.set_object_enabled(False)
         self.simulator.reset()
 
     def test_exact_model_and_named_joint_binding(self):
@@ -39,6 +41,28 @@ class SimulatorTests(unittest.TestCase):
         np.testing.assert_allclose(state["joints"], HOME, atol=1e-9)
         self.assertEqual(len(state["joint_velocities"]), 7)
         self.assertEqual(len(state["tcp"]["position"]), 3)
+
+    def test_base_axes_key_rotates_while_origin_stays_anchored(self):
+        simulator = self.simulator
+        camera = mujoco.MjvGLCamera()
+        camera.pos[:] = simulator.data.xpos[simulator._base_body] + [0, 0, 1]
+        camera.forward[:] = [0, 0, -1]
+        camera.up[:] = [0, 1, 0]
+        camera.frustum_near = 0.1
+        camera.frustum_bottom = -0.05
+        camera.frustum_top = 0.05
+
+        upright = np.zeros((480, 640, 3), dtype=np.uint8)
+        simulator._draw_base_axes_locked(upright, camera)
+        np.testing.assert_array_equal(upright[240, 320], [240, 244, 245])
+        self.assertGreater(upright[59, 76, 2], upright[59, 76, 1])
+        self.assertGreater(upright[42, 59, 1], upright[42, 59, 2])
+
+        camera.up[:] = [1, 0, 0]
+        rotated = np.zeros_like(upright)
+        simulator._draw_base_axes_locked(rotated, camera)
+        self.assertFalse(np.array_equal(upright[:110, :110], rotated[:110, :110]))
+        np.testing.assert_array_equal(upright[110:], rotated[110:])
 
     def test_joint_target_limits_and_pd_control(self):
         target = HOME.copy()
@@ -80,6 +104,21 @@ class SimulatorTests(unittest.TestCase):
         with self.assertRaises(MotionRejected):
             self.simulator.set_gripper(1.1)
 
+    def test_teaching_object_is_inactive_on_startup_in_both_modes(self):
+        for mode in ("s1", "s2"):
+            with self.subTest(mode=mode):
+                simulator = Simulator(self.repository, autostart=False, mode=mode)
+                try:
+                    self.assertFalse(simulator.state()["object"]["enabled"])
+                    self.assertFalse(simulator.reset()["object"]["enabled"])
+                    self.assertFalse(np.any(simulator.model.geom_rgba[simulator._object_geoms, 3]))
+                    self.assertFalse(np.any(simulator.model.geom_contype[simulator._object_geoms]))
+                    self.assertFalse(np.any(simulator.model.geom_conaffinity[simulator._object_geoms]))
+                    self.assertTrue(simulator.set_object_enabled(True)["object"]["enabled"])
+                    self.assertTrue(simulator.reset()["object"]["enabled"])
+                finally:
+                    simulator.close()
+
     def test_gripper_mimic_joints_remain_symmetric(self):
         self.simulator.set_gripper(0.5)
         with self.simulator._lock:
@@ -95,6 +134,7 @@ class SimulatorTests(unittest.TestCase):
         )
 
     def test_centered_grasp_lifts_and_releases_object(self):
+        self.simulator.set_object_enabled(True)
         rotation = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float)
         quaternion = _matrix_to_quaternion(rotation)
         self.simulator.set_cartesian_target([0.532, 0.0, 0.07175], quaternion)
@@ -138,6 +178,7 @@ class SimulatorTests(unittest.TestCase):
             self.assertFalse(self.simulator._object_grasped)
 
     def test_external_qp_mirror_latches_and_releases_object(self):
+        self.simulator.set_object_enabled(True)
         rotation = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float)
         quaternion = _matrix_to_quaternion(rotation)
 
@@ -171,6 +212,7 @@ class SimulatorTests(unittest.TestCase):
         self.assertFalse(self.simulator.state()["object_grasped"])
 
     def test_object_pose_can_be_changed_and_restored(self):
+        self.simulator.set_object_enabled(True)
         state = self.simulator.set_object_pose(
             [0.60, 0.10, 0.10],
             [1.0, 0.0, 0.0, 0.0],
@@ -182,6 +224,46 @@ class SimulatorTests(unittest.TestCase):
         )
         with self.assertRaises(MotionRejected):
             self.simulator.set_object_pose([1.2, 0.0, 0.1], [1, 0, 0, 0])
+
+    def test_object_toggle_preserves_pose_and_removes_geometry_and_contacts(self):
+        simulator = self.simulator
+        simulator.set_object_enabled(True)
+        position = [0.60, 0.10, 0.07]
+        quaternion = [1.0, 0.0, 0.0, 0.0]
+        simulator.set_object_pose(position, quaternion)
+
+        model, data = simulator.model, simulator.data
+        scene = mujoco.MjvScene(model, maxgeom=1000)
+        geom_type = mujoco.mjtObj.mjOBJ_GEOM
+
+        def object_is_visible():
+            mujoco.mjv_updateScene(
+                model, data, mujoco.MjvOption(), None, mujoco.MjvCamera(),
+                mujoco.mjtCatBit.mjCAT_ALL, scene,
+            )
+            return any(
+                geom.objtype == geom_type and geom.objid in simulator._object_geoms
+                for geom in scene.geoms[:scene.ngeom]
+            )
+
+        def object_has_contact():
+            return any(simulator._object_geom in contact.geom for contact in data.contact)
+
+        self.assertTrue(object_is_visible())
+        self.assertTrue(object_has_contact())
+        self.assertFalse(simulator.set_object_enabled(False)["object"]["enabled"])
+        self.assertFalse(object_is_visible())
+        self.assertFalse(object_has_contact())
+        with self.assertRaises(MotionRejected):
+            simulator.set_object_pose(position, quaternion)
+        for _ in range(10):
+            simulator._step_kinematic_servo(model.opt.timestep)
+        state = simulator.set_object_enabled(True)
+        self.assertTrue(state["object"]["enabled"])
+        np.testing.assert_allclose(state["object"]["position"], position)
+        np.testing.assert_allclose(state["object"]["quaternion"], quaternion)
+        self.assertTrue(object_is_visible())
+        self.assertTrue(object_has_contact())
 
     def test_gripper_only_action_preserves_arm_target(self):
         before = self.simulator.state()["joint_targets"]
