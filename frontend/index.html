@@ -75,6 +75,17 @@
         <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="mask" aria-pressed="false">Mask</button>
         <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="detection" aria-pressed="false">Detection</button>
       </div>
+      <div id="base-axes-controls" class="workspace-axes-controls">
+        <label class="workspace-axes-toggle">
+          <input id="base-axes-toggle" type="checkbox">
+          <span>Show base axes</span>
+        </label>
+        <span id="base-axes-key" class="base-axes-key" hidden>
+          <span class="base-axis-x">+X forward</span>
+          <span class="base-axis-y">+Y left</span>
+          <span class="base-axis-z">+Z up</span>
+        </span>
+      </div>
       <div id="rgb-overlay-controls" class="rgb-overlay-controls" hidden>
         <label class="rgb-overlay-toggle">
           <input id="rgb-charuco-toggle" type="checkbox">
@@ -473,9 +484,9 @@
         <section class="tab-panel" id="panel-object" role="tabpanel" aria-labelledby="tab-object" hidden>
           <div class="section-heading">
             <div><h2>Object pose</h2><p>Place and orient the teaching object in the robot-base frame</p></div>
-            <button id="object-toggle" class="button secondary" type="button" data-manual-motion disabled>Deactivate object</button>
+            <button id="object-toggle" class="button secondary" type="button" data-manual-motion disabled>Activate object</button>
           </div>
-          <form id="object-form" class="editor-form object-form">
+          <form id="object-form" class="editor-form object-form" hidden>
             <fieldset class="coordinate-group span-2">
               <legend>Position (m)</legend>
               <label>X<input data-object-input="x" type="number" min="-0.10" max="1.05" step="0.001" required></label>

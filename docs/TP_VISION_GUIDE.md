@@ -31,8 +31,9 @@ KINOVA_SIM_MODE=s1 simulation/kinova_webapp/run.sh
 ```
 
 Switch to **S2** before starting this vision exercise. Stop the server and
-restart it with `KINOVA_SIM_MODE=s2`; the same saved actions, sequences, object
-pose, and protection zones remain available.
+restart it with `KINOVA_SIM_MODE=s2`; the same saved actions, sequences, and
+protection zones remain available. The teaching object starts off. Open
+**Object** and click **Activate object** before beginning the exercise.
 
 ## Part 1: Inspect the sensor
 

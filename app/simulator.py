@@ -199,6 +199,8 @@ class Simulator:
         self._last_step_at: float | None = None
         self._renderer: mujoco.Renderer | None = None
         self._frame: bytes | None = None
+        self._base_axes_frame: bytes | None = None
+        self._base_axes_requested_until = 0.0
         self._frame_error: str | None = None
         self._render_disabled = False
         self.render_size = render_size
@@ -271,6 +273,7 @@ class Simulator:
             [self._id(mujoco.mjtObj.mjOBJ_ACTUATOR, f"{n}_motor") for n in JOINT_NAMES]
         )
         self._tcp_body = self._id(mujoco.mjtObj.mjOBJ_BODY, "end_effector_link")
+        self._base_body = self._id(mujoco.mjtObj.mjOBJ_BODY, "base_link")
         self._gripper_actuator = self._id(
             mujoco.mjtObj.mjOBJ_ACTUATOR, "robotiq_85_left_knuckle_joint_motor"
         )
@@ -317,6 +320,7 @@ class Simulator:
         self._last_error: str | None = None
         self._kp = np.array([80, 80, 65, 65, 25, 25, 18], dtype=float)
         self._kd = np.array([10, 10, 8, 8, 3, 3, 2], dtype=float)
+        self._set_object_enabled_locked(False)
         self._initialize_home()
         if autostart:
             self.start()
@@ -407,6 +411,8 @@ class Simulator:
 
     def _initialize_home(self) -> None:
         mujoco.mj_resetData(self.model, self.data)
+        if not self._object_enabled:
+            self._inactive_object_pose = self._object_default_qpos.copy()
         self.data.qpos[self._qpos] = HOME
         self._target = HOME.copy()
         self._goal = HOME.copy()
@@ -614,11 +620,23 @@ class Simulator:
             self._renderer.update_scene(self.data, camera=camera)
             self._append_zone_geometries_locked()
             rgb = self._renderer.render()
-            ok, encoded = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 82])
+            workspace = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            ok, encoded = cv2.imencode(".jpg", workspace, [cv2.IMWRITE_JPEG_QUALITY, 82])
             if ok:
                 self._frame = encoded.tobytes()
                 self._frame_error = None
             now = time.monotonic()
+            if now < self._base_axes_requested_until:
+                cameras = self._renderer.scene.camera
+                camera_pose = mujoco.mjv_averageCamera(cameras[0], cameras[1])
+                self._draw_base_axes_locked(workspace, camera_pose)
+                ok, encoded = cv2.imencode(
+                    ".jpg", workspace, [cv2.IMWRITE_JPEG_QUALITY, 82],
+                )
+                if ok:
+                    self._base_axes_frame = encoded.tobytes()
+            else:
+                self._base_axes_frame = None
             if self._perception_enabled and now - self._sensor_last_render_at >= self._sensor_period:
                 try:
                     self._render_sensor_locked()
@@ -946,6 +964,43 @@ class Simulator:
             }
         )
         return result, mask, overlay
+
+    def _draw_base_axes_locked(self, image: np.ndarray, camera: mujoco.MjvGLCamera) -> None:
+        """Draw a camera-aligned orientation key and mark the base in the scene."""
+        height, width = image.shape[:2]
+        right = np.cross(camera.forward, camera.up)
+        rotation = self.data.xmat[self._base_body].reshape(3, 3)
+        vertical_span = camera.frustum_top - camera.frustum_bottom
+        displacement = self.data.xpos[self._base_body] - camera.pos
+        depth = float(displacement @ camera.forward)
+        if vertical_span > 0 and depth > camera.frustum_near:
+            scale = 1.0 if camera.orthographic else camera.frustum_near / depth
+            x = (float(displacement @ right) * scale - camera.frustum_center) * height / vertical_span
+            y = (camera.frustum_top - float(displacement @ camera.up) * scale) * height / vertical_span
+            origin = (round(width / 2 + x), round(y))
+            if 0 <= origin[0] < width and 0 <= origin[1] < height:
+                cv2.circle(image, origin, 5, (20, 25, 29), -1, cv2.LINE_AA)
+                cv2.circle(image, origin, 3, (240, 244, 245), -1, cv2.LINE_AA)
+
+        hub = np.array([59.0, 59.0])
+        center = (59, 59)
+        ink = (28, 35, 40)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        cv2.circle(image, center, 48, ink, -1, cv2.LINE_AA)
+        cv2.circle(image, center, 48, (106, 122, 132), 1, cv2.LINE_AA)
+        colors = ((78, 91, 255), (112, 224, 89), (255, 174, 81))  # BGR
+        for axis, (label, color) in enumerate(zip(("+X", "+Y", "+Z"), colors)):
+            direction = rotation[:, axis]
+            vector = np.array([direction @ right, -direction @ camera.up])
+            tip = tuple(np.rint(hub + 28 * vector).astype(int))
+            if np.linalg.norm(vector) < 0.15:
+                cv2.circle(image, tip, 4, color, 1, cv2.LINE_AA)
+                continue
+            cv2.arrowedLine(image, center, tip, color, 2, cv2.LINE_AA, tipLength=0.25)
+            label_pos = tuple(np.rint(hub + 37 * vector / np.linalg.norm(vector) + [-7, 4]).astype(int))
+            cv2.putText(image, label, label_pos, font, 0.38, ink, 3, cv2.LINE_AA)
+            cv2.putText(image, label, label_pos, font, 0.38, color, 1, cv2.LINE_AA)
+        cv2.circle(image, center, 2, (240, 244, 245), -1, cv2.LINE_AA)
 
     def _append_zone_geometries_locked(self) -> None:
         if self.repository is None or self._renderer is None:
@@ -1463,8 +1518,12 @@ class Simulator:
                 "error": self._last_error,
             }
 
-    def frame(self) -> bytes | None:
+    def frame(self, *, base_axes: bool = False) -> bytes | None:
         with self._lock:
+            if base_axes:
+                self._base_axes_requested_until = time.monotonic() + 1.0
+                if self._base_axes_frame is not None:
+                    return self._base_axes_frame
             return self._frame
 
     def sensor_frame(self, view: str) -> bytes | None:
@@ -1598,7 +1657,6 @@ class Simulator:
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
-            self._set_object_enabled_locked(True)
             self._initialize_home()
             self._stopped = False
             self._last_error = None

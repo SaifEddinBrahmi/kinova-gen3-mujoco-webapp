@@ -173,9 +173,9 @@ class McRtcBackend:
         state["frame_error"] = mirror.get("frame_error")
         return state
 
-    def frame(self) -> bytes | None:
+    def frame(self, *, base_axes: bool = False) -> bytes | None:
         self._sync_view()
-        return self._view.frame()
+        return self._view.frame(base_axes=base_axes)
 
     def sensor_frame(self, view: str) -> bytes | None:
         self._sync_view()

@@ -13,6 +13,7 @@ const appState = {
   calibration: {},
   mode: "s2",
   cameraView: "workspace",
+  baseAxesEnabled: false,
   charucoOverlay: false,
   sequenceSteps: [],
   editingActionId: null,
@@ -262,6 +263,7 @@ function applyMode() {
     "code-lab-active",
     activeTab?.dataset.tab === "code-lab",
   );
+  updateBaseAxesControls();
 }
 
 function renderRobotState() {
@@ -337,10 +339,10 @@ function renderRobotState() {
   }
   const object = appState.robot.object || {};
   const objectToggle = $("#object-toggle");
-  objectToggle.textContent = object.enabled === false ? "Activate object" : "Deactivate object";
+  objectToggle.textContent = object.enabled === true ? "Deactivate object" : "Activate object";
   objectToggle.disabled = motionIsRunning() || object.enabled == null || objectToggle.dataset.pending === "true";
   $("#object-form").inert = motionIsRunning();
-  $("#object-form").hidden = object.enabled === false;
+  $("#object-form").hidden = object.enabled !== true;
   const objectValues = {
     x: object.x,
     y: object.y,
@@ -515,6 +517,7 @@ function setupTabs() {
       "code-lab-active",
       tab.dataset.tab === "code-lab",
     );
+    updateBaseAxesControls();
   };
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => {
@@ -598,10 +601,22 @@ const cameraViews = {
   },
 };
 
+function shouldShowBaseAxes() {
+  return appState.cameraView === "workspace" && appState.baseAxesEnabled;
+}
+
+function updateBaseAxesControls() {
+  const visible = shouldShowBaseAxes();
+  $("#base-axes-controls").hidden = appState.cameraView !== "workspace";
+  $("#base-axes-toggle").checked = visible;
+  $("#base-axes-key").hidden = !visible;
+}
+
 function cameraEndpoint() {
   if (appState.cameraView === "rgb" && appState.charucoOverlay) {
     return "/api/calibration/overlay.jpg";
   }
+  if (shouldShowBaseAxes()) return "/api/frame/axes.jpg";
   return cameraViews[appState.cameraView].endpoint;
 }
 
@@ -609,6 +624,7 @@ function setCameraView(view) {
   if (!cameraViews[view]) return;
   if (appState.mode === "s1" && view !== "workspace") view = "workspace";
   appState.cameraView = view;
+  updateBaseAxesControls();
   const details = cameraViews[view];
   $("#camera-title").textContent = details.title;
   $("#camera-subtitle").textContent = view === "rgb" && appState.charucoOverlay
@@ -647,6 +663,11 @@ function setupCamera() {
   const refresh = () => {
     image.src = `${cameraEndpoint()}?t=${Date.now()}`;
   };
+  $("#base-axes-toggle").addEventListener("change", (event) => {
+    appState.baseAxesEnabled = event.target.checked;
+    updateBaseAxesControls();
+    refresh();
+  });
   image.addEventListener("load", () => {
     error.hidden = true;
   });
@@ -1578,6 +1599,7 @@ function openActionEditor(type) {
   form.hidden = true;
   renderRobotState();
   form.hidden = false;
+  updateBaseAxesControls();
   window.setTimeout(() => form.elements.name.focus(), 0);
 }
 
@@ -1644,6 +1666,7 @@ function closeActionEditor() {
   appState.editingAction = null;
   $("button[type='submit']", form).textContent = "Save action";
   $("#action-editor-preview").hidden = false;
+  updateBaseAxesControls();
 }
 
 function setupActionEditor() {

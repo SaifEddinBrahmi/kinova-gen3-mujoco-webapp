@@ -5,6 +5,7 @@ JSON API (all request bodies and successful non-frame responses are JSON):
   GET  /api/state                         -> live simulator state
   GET  /api/mode                          -> active classroom mode
   GET  /api/frame (also /api/frame.jpg)   -> image/jpeg (503 until available)
+  GET  /api/frame/axes.jpg                -> workspace JPEG with robot-base axes
   GET  /api/perception                    -> virtual RGB-D detection result
   GET  /api/perception/{view}             -> rgb/depth/mask/detection image
   PATCH /api/perception/config            -> update OpenCV HSV thresholds
@@ -154,8 +155,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "perception_enabled": bool(state.get("perception_enabled", True)),
                     },
                 )
-            if method == "GET" and parts in (["frame"], ["frame.jpg"]):
-                frame = self.app.simulator.frame()
+            if method == "GET" and parts in (["frame"], ["frame.jpg"], ["frame", "axes.jpg"]):
+                frame = (
+                    self.app.simulator.frame(base_axes=True)
+                    if parts == ["frame", "axes.jpg"] else self.app.simulator.frame()
+                )
                 if frame is None:
                     return self._error(HTTPStatus.SERVICE_UNAVAILABLE, "frame is not ready")
                 return self._bytes(HTTPStatus.OK, frame, "image/jpeg", "no-store")
