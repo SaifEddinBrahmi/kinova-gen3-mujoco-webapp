@@ -281,6 +281,24 @@ class SimulatorTests(unittest.TestCase):
         with self.assertRaises(MotionRejected):
             self.simulator.set_speed_scale(1.1)
 
+    def test_motion_time_accounts_for_slow_speed_and_continuous_joint_wrap(self):
+        simulator = self.simulator
+        try:
+            target = HOME.copy()
+            target[0] += np.deg2rad(350)
+            simulator.set_speed_scale(0.1)
+            state = simulator.set_joint_targets(target)
+            self.assertAlmostEqual(state["joint_targets"][0] - HOME[0], np.deg2rad(-10))
+            self.assertAlmostEqual(simulator.motion_time_remaining(), np.deg2rad(10) / 0.07)
+            target[0] = HOME[0] + np.deg2rad(60)
+            simulator.set_joint_targets(target)
+            slow_time = simulator.motion_time_remaining()
+            self.assertGreater(slow_time, 8)
+            simulator.set_speed_scale(0.5)
+            self.assertAlmostEqual(slow_time, simulator.motion_time_remaining() * 5)
+        finally:
+            simulator.set_speed_scale(0.5)
+
     def test_camera_zoom_is_bounded_and_resettable(self):
         initial = self.simulator.state()["camera_distance"]
         zoomed = self.simulator.zoom_camera(-0.15)["camera_distance"]

@@ -1832,6 +1832,7 @@ class Simulator:
         with self._lock:
             target = self._clamp_joints(target)
             current = self.data.qpos[self._qpos].copy()
+            target = self._nearest_joint_targets_locked(current, target)
             path = self._joint_path_positions_locked(current, target)
             self._reject_zones(path)
             self._goal = target
@@ -1886,7 +1887,9 @@ class Simulator:
             target = self._solve_ik_locked(
                 desired_position, desired_matrix
             )
-            path = self._joint_path_positions_locked(self.data.qpos[self._qpos].copy(), target)
+            current = self.data.qpos[self._qpos].copy()
+            target = self._nearest_joint_targets_locked(current, target)
+            path = self._joint_path_positions_locked(current, target)
             self._reject_zones(path)
             self._goal = target
             self._tcp_goal_position = desired_position.copy()
@@ -1894,6 +1897,15 @@ class Simulator:
             self._stopped = False
             self._last_error = None
         return self.state()
+
+    def motion_time_remaining(self) -> float:
+        """Estimate settling time using the same speed limits as the servo."""
+        with self._lock:
+            current = self.data.qpos[self._qpos]
+            remaining = self._nearest_joint_targets_locked(current, self._goal) - current
+            joint_time = np.max(np.abs(remaining) / (self._joint_speed * self._speed_scale))
+            gripper_time = abs(self._gripper_target - self._gripper_reference) / self._gripper_speed
+            return max(float(joint_time), gripper_time)
 
     def execute_action(self, action: dict[str, Any]) -> dict[str, Any]:
         if action.get("type") == "joint":
@@ -1992,6 +2004,16 @@ class Simulator:
                 if value[i] < lo or value[i] > hi:
                     raise MotionRejected(f"{JOINT_NAMES[i]} target is outside [{lo:.3f}, {hi:.3f}]")
         return value
+
+    def _nearest_joint_targets_locked(self, current: np.ndarray, target: np.ndarray) -> np.ndarray:
+        """Use the same shortest turn for planning and execution on continuous joints."""
+        result = target.copy()
+        for index, joint_id in enumerate(self._joint_ids):
+            if not self.model.jnt_limited[joint_id]:
+                delta = target[index] - current[index]
+                if abs(delta) > math.pi:
+                    result[index] = current[index] + math.atan2(math.sin(delta), math.cos(delta))
+        return result
 
     def _joint_path_positions_locked(self, start: np.ndarray, end: np.ndarray) -> list[np.ndarray]:
         saved = self.data.qpos[self._qpos].copy()

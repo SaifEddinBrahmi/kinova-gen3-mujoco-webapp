@@ -588,6 +588,10 @@ class KinovaServer(ThreadingHTTPServer):
                             else:
                                 self.simulator.execute_action(action)
                     timeout = 90.0 if action_id == HOME_ACTION_ID else float(action.get("duration", 2.0)) + 6.0
+                    # The time needed for the same action increases at lower servo speeds.
+                    estimate = getattr(self.simulator, "motion_time_remaining", None)
+                    if estimate is not None:
+                        timeout = max(timeout, 1.5 * estimate() + 2.0)
                     deadline = time.monotonic() + timeout
                     while time.monotonic() < deadline:
                         if self._sequence_cancel.is_set():

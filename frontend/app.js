@@ -18,6 +18,7 @@ const appState = {
   sequenceSteps: [],
   editingActionId: null,
   editingAction: null,
+  actionEditBaseline: null,
   editingSequenceId: null,
   frameTimer: null,
   stateTimer: null,
@@ -135,8 +136,7 @@ function jointLimit(index) {
   return appState.robot.joint_limits?.[index] || null;
 }
 
-function internalJointAngle(index, displayed) {
-  const reference = getJointTargets()[index];
+function internalJointAngle(index, displayed, reference = getJointTargets()[index]) {
   const candidate = nearestEquivalentAngle(displayed, reference);
   const limit = jointLimit(index);
   if (!limit) return candidate;
@@ -295,6 +295,7 @@ function renderRobotState() {
   $$("[data-manual-motion]").forEach((control) => {
     control.disabled = motionIsRunning() || control.dataset.pending === "true";
   });
+  syncMotionSpeed();
   if (motionIsRunning() && $("#joint-dial-dialog").open) {
     $("#joint-dial-dialog").close();
   }
@@ -1346,11 +1347,27 @@ function quaternionToEulerDegrees(quaternion = [1, 0, 0, 0]) {
   let [w, x, y, z] = quaternion.map(Number);
   const norm = Math.hypot(w, x, y, z) || 1;
   [w, x, y, z] = [w / norm, x / norm, y / norm, z / norm];
-  const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
   const pitchInput = Math.max(-1, Math.min(1, 2 * (w * y - z * x)));
+  if (Math.abs(pitchInput) >= 1 - 1e-12) {
+    // At vertical pitch only the combined roll/yaw is observable. Use yaw = 0.
+    const roll = 2 * Math.atan2(x, w) * 180 / Math.PI;
+    return [displayAngle(roll + 180) - 180, Math.sign(pitchInput) * 90, 0];
+  }
+  const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
   const pitch = Math.asin(pitchInput);
   const yaw = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
   return [roll, pitch, yaw].map((value) => value * 180 / Math.PI);
+}
+
+function syncMotionSpeed({ force = false } = {}) {
+  const slider = $("#speed-slider");
+  const scale = appState.robot.speed_scale;
+  const available = appState.robot.backend !== "mc_rtc" && Number.isFinite(scale);
+  slider.disabled = !available || motionIsRunning() || slider.dataset.pending === "true";
+  if (!force && (slider.dataset.pending === "true" || slider.matches(":active"))) return;
+  const percent = available ? Math.round(scale * 100) : null;
+  if (available) slider.value = String(percent);
+  $("#speed-value").textContent = available ? `${percent}%` : "—";
 }
 
 function setupActionDraftControls() {
@@ -1387,11 +1404,19 @@ function setupActionDraftControls() {
     }
   });
   $("#speed-slider").addEventListener("input", (event) => { $("#speed-value").textContent = `${event.target.value}%`; });
-  $("#speed-slider").addEventListener("change", (event) => {
-    api("/api/speed", {
-      method: "POST",
-      body: { scale: Number(event.target.value) / 100 },
-    }).catch((error) => toast(error.message || "Unable to change speed", "error"));
+  $("#speed-slider").addEventListener("change", async (event) => {
+    const slider = event.currentTarget;
+    const scale = Number(slider.value) / 100;
+    try {
+      await withBusy(slider, async () => {
+        const state = await api("/api/speed", { method: "POST", body: { scale } });
+        appState.robot.speed_scale = state.speed_scale;
+      });
+    } catch (_) {
+      await refreshState();
+    } finally {
+      syncMotionSpeed({ force: true });
+    }
   });
 
   let holdDelay;
@@ -1476,20 +1501,39 @@ function actionEditorPayload() {
     }
     return input.valueAsNumber;
   };
+  const unchanged = (input, value) => appState.actionEditBaseline?.get(input) === value;
   if (type === "joint") {
     payload.joints = $$('[data-joint-input]').map((input) => {
       const index = Number(input.dataset.jointInput);
-      return internalJointAngle(index, draftValue(input)) * Math.PI / 180;
+      const degrees = draftValue(input);
+      const saved = appState.editingAction?.joints?.[index];
+      if (Number.isFinite(saved)) {
+        return unchanged(input, degrees) ? saved : internalJointAngle(index, degrees, saved * 180 / Math.PI) * Math.PI / 180;
+      }
+      return internalJointAngle(index, degrees) * Math.PI / 180;
     });
   } else if (type === "cartesian") {
-    const value = (axis) => draftValue($(`[data-axis-input="${axis}"]`));
-    payload.position = [value("x") / 1000, value("y") / 1000, value("z") / 1000];
-    payload.quaternion = eulerDegreesToQuaternion(
-      value("roll"), value("pitch"), value("yaw"),
-    );
+    const axisInput = (axis) => $(`[data-axis-input="${axis}"]`);
+    payload.position = ["x", "y", "z"].map((axis, index) => {
+      const input = axisInput(axis);
+      const millimetres = draftValue(input);
+      const saved = appState.editingAction?.position?.[index];
+      return Number.isFinite(saved) && unchanged(input, millimetres) ? saved : millimetres / 1000;
+    });
+    const rotationInputs = ["roll", "pitch", "yaw"].map(axisInput);
+    const angles = rotationInputs.map(draftValue);
+    const savedRotation = appState.editingAction?.quaternion;
+    if (rotationInputs.every((input, index) => unchanged(input, angles[index]))) {
+      if (Array.isArray(savedRotation)) payload.quaternion = savedRotation.slice();
+    } else {
+      payload.quaternion = eulerDegreesToQuaternion(...angles);
+    }
   } else if (type === "pick_place") {
     const value = (name) => readNumber(form.elements[name].value, NaN);
-    const millimetres = (names) => names.map((name) => value(name) / 1000);
+    const millimetres = (names, saved) => names.map((name, index) => {
+      const current = value(name);
+      return Number.isFinite(saved?.[index]) && unchanged(form.elements[name], current) ? saved[index] : current / 1000;
+    });
     const orientation = eulerDegreesToQuaternion(
       value("grasp_roll"), value("grasp_pitch"), value("grasp_yaw"),
     );
@@ -1504,15 +1548,21 @@ function actionEditorPayload() {
     if (open < 0 || open > 1 || close < 0 || close > 1) {
       throw new Error("Gripper commands must be between 0 and 1");
     }
-    payload.pregrasp_position = millimetres(["pregrasp_x", "pregrasp_y", "pregrasp_z"]);
-    payload.grasp_position = millimetres(["grasp_x", "grasp_y", "grasp_z"]);
-    payload.pregrasp_quaternion = orientation;
-    payload.grasp_quaternion = orientation;
-    payload.destination_offset = millimetres(["offset_x", "offset_y", "offset_z"]);
-    payload.open = open;
-    payload.close = close;
+    const saved = appState.editingAction;
+    const sameOrientation = ["grasp_roll", "grasp_pitch", "grasp_yaw"]
+      .every((name) => unchanged(form.elements[name], value(name)));
+    payload.pregrasp_position = millimetres(["pregrasp_x", "pregrasp_y", "pregrasp_z"], saved?.pregrasp_position);
+    payload.grasp_position = millimetres(["grasp_x", "grasp_y", "grasp_z"], saved?.grasp_position);
+    payload.pregrasp_quaternion = sameOrientation && saved?.pregrasp_quaternion ? saved.pregrasp_quaternion.slice() : orientation;
+    payload.grasp_quaternion = sameOrientation && saved?.grasp_quaternion ? saved.grasp_quaternion.slice() : orientation;
+    payload.destination_offset = millimetres(["offset_x", "offset_y", "offset_z"], saved?.destination_offset);
+    payload.open = Number.isFinite(saved?.open) && unchanged(form.elements.open_command, open) ? saved.open : open;
+    payload.close = Number.isFinite(saved?.close) && unchanged(form.elements.close_command, close) ? saved.close : close;
   } else {
-    payload.gripper = draftValue($("#gripper-input"));
+    const input = $("#gripper-input");
+    const target = draftValue(input);
+    const saved = appState.editingAction?.gripper;
+    payload.gripper = Number.isFinite(saved) && unchanged(input, target) ? saved : target;
   }
   return payload;
 }
@@ -1562,6 +1612,7 @@ function openActionEditor(type) {
   const form = $("#action-form");
   appState.editingActionId = null;
   appState.editingAction = null;
+  appState.actionEditBaseline = null;
   const cartesian = type === "cartesian";
   const gripperOnly = type === "gripper";
   const pickPlace = type === "pick_place";
@@ -1654,6 +1705,9 @@ function editAction(actionId) {
     $("#gripper-input").value = formatNumber(target, 2);
     $("#gripper-slider").value = String(target);
   }
+  appState.actionEditBaseline = new Map(
+    $$('input[type="number"]', form).map((input) => [input, input.valueAsNumber]),
+  );
   window.setTimeout(() => form.elements.name.focus(), 0);
 }
 
@@ -1664,6 +1718,7 @@ function closeActionEditor() {
   form.elements.name.value = "";
   appState.editingActionId = null;
   appState.editingAction = null;
+  appState.actionEditBaseline = null;
   $("button[type='submit']", form).textContent = "Save action";
   $("#action-editor-preview").hidden = false;
   updateBaseAxesControls();
@@ -2078,15 +2133,19 @@ function setupResourceForms() {
   $("#object-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.currentTarget;
-    const value = (axis) => readNumber($(`[data-object-input="${axis}"]`).value, NaN);
+    const input = (axis) => $(`[data-object-input="${axis}"]`, form);
+    const value = (axis) => input(axis).valueAsNumber;
+    const orientationAxes = ["roll", "pitch", "yaw"];
+    const rotationEdited = orientationAxes.some((axis) => input(axis).dataset.dirty);
+    const quaternion = rotationEdited || !appState.robot.object?.quaternion
+      ? eulerDegreesToQuaternion(...orientationAxes.map(value))
+      : appState.robot.object.quaternion;
     withBusy($("button[type='submit']", form), async () => {
       await api("/api/object/pose", {
         method: "POST",
         body: {
           position: [value("x"), value("y"), value("z")],
-          quaternion: eulerDegreesToQuaternion(
-            value("roll"), value("pitch"), value("yaw"),
-          ),
+          quaternion,
         },
       });
       clearObjectDraft();
