@@ -5,32 +5,53 @@ the server. The student PCs need only a web browser. You do not need ROS 2,
 WSL, or the Linux launcher. The full Windows setup has not yet been tested,
 so check the live 3D view before class.
 
-## 1. Get the simulator and install its dependencies
+## 1. First-time setup: install Python
 
-Install 64-bit Python 3 with the `py` command, and Git if you will clone
-the repository. If this is a managed PC and installation is blocked, ask IT.
-In **PowerShell**, run:
+If `py -3.12 --version` already prints a version, skip this step. Otherwise,
+run the following in **PowerShell** to install the
+[official Python Install Manager](https://docs.python.org/3/using/windows.html):
+
+```powershell
+Add-AppxPackage -AppInstallerFile https://www.python.org/ftp/python/pymanager/pymanager.appinstaller
+```
+
+Close and reopen PowerShell, then install and check Python:
+
+```powershell
+py install 3.12
+py -3.12 --version
+```
+
+Continue once you see `Python 3.12.x`. If the school PC blocks the
+installation or asks for an administrator password, stop and ask IT to
+install **Python 3.12 (64-bit) with pip**.
+
+## 2. Install and start the simulator
+
+If you received `kinova_webapp-TP1.zip` by USB, copy it to the Windows PC
+and extract it. Open the extracted `kinova_webapp` folder in File Explorer
+(the one containing `requirements.txt`), then right-click inside it and
+choose **Open in Terminal**.
+
+If you're using Git instead, run these commands while signed in with access
+to the private repository:
 
 ```powershell
 git clone --branch main https://github.com/SaifEddinBrahmi/kinova-gen3-mujoco-webapp.git
 cd kinova-gen3-mujoco-webapp
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-The robot model, meshes, and textures are included in `main`. If Git isn't
-available, download and extract the ZIP for `main` while signed in to the
-private GitHub repository. Open PowerShell in the extracted folder containing
-`requirements.txt` and start at `py -m venv .venv`.
-
-## 2. Start the first student instance
-
-Run the Python server directly from the simulator folder. **Do not set
-`MUJOCO_GL=egl`**; that was for the Linux host.
+From the simulator folder, run the three commands below. Installing the
+Python packages requires Internet access. The ZIP already includes the
+robot assets. **Do not set `MUJOCO_GL=egl`** on Windows.
 
 ```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe .\app\server.py --backend kinematic --mode s1 --host 0.0.0.0 --port 8101 --data .\var\instances\student01.json
 ```
+
+For later sessions, run only the last command to start the server again.
 
 Keep PowerShell open. On the host, open
 [http://127.0.0.1:8101/](http://127.0.0.1:8101/) and check that the live 3D
@@ -56,8 +77,9 @@ back up that folder before replacing the simulator folder.
 
 ## If something doesn't work
 
-- **`py` is not recognized:** check whether Python and its launcher are
-  installed. Ask IT if you cannot install them yourself.
+- **`py` is not recognized:** close and reopen PowerShell after installing the
+  Python Install Manager. If IT installed Python without the launcher and
+  `python --version` shows `Python 3.12.x`, use `python -m venv .venv` instead.
 - **The page opens but the robot view is blank:** check PowerShell for MuJoCo
   or OpenGL errors and ask IT to check the graphics driver if needed.
 - **It works on the host but not on a student PC:** ask IT to allow the
