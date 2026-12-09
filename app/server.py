@@ -374,11 +374,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             body = self._body()
             if kind == "zones" and ("center" in body or "size" in body):
                 current = repository.get(kind, item_id)
-                if "center" not in body or "size" not in body:
-                    center = [(current["min"][i] + current["max"][i]) / 2 for i in range(3)]
-                    size = [current["max"][i] - current["min"][i] for i in range(3)]
-                    body.setdefault("center", dict(zip(("x", "y", "z"), center)))
-                    body.setdefault("size", dict(zip(("x", "y", "z"), size)))
+                shape = body.get("shape", current.get("shape", "box"))
+                if shape == "box" and ("center" not in body or "size" not in body):
+                    center = current.get("center")
+                    size = current.get("size")
+                    if not isinstance(center, dict) or not isinstance(size, dict):
+                        center = [(current["min"][i] + current["max"][i]) / 2 for i in range(3)]
+                        size = [current["max"][i] - current["min"][i] for i in range(3)]
+                        center = dict(zip(("x", "y", "z"), center))
+                        size = dict(zip(("x", "y", "z"), size))
+                    body.setdefault("center", center)
+                    body.setdefault("size", size)
                 body = self._normalize_zone(body)
             if method == "PUT" and "name" not in body:
                 raise RepositoryError("name is required")

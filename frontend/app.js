@@ -9,6 +9,8 @@ const appState = {
   zones: [],
   zonePreview: null,
   zoneAppliedSignature: "",
+  editingZoneId: null,
+  editingZoneEnabled: false,
   perception: {},
   calibration: {},
   mode: "s2",
@@ -2023,9 +2025,7 @@ function vectorFrom(zone, name) {
 
 function renderZones() {
   const list = $("#zones-list");
-  const zones = appState.zonePreview
-    ? [{ ...appState.zonePreview, preview: true }, ...appState.zones]
-    : appState.zones;
+  const zones = appState.zones;
   if (!zones.length) {
     list.innerHTML = '<div class="empty-state">No restricted zones</div>';
     return;
@@ -2043,13 +2043,14 @@ function renderZones() {
       const size = vectorFrom(zone, "size");
       dimensions = `Size ${formatNumber(size.x, 3)} × ${formatNumber(size.y, 3)} × ${formatNumber(size.z, 3)} m`;
     }
-    const actions = zone.preview
-      ? `<span class="resource-status preview-status">Preview</span>
-          <button class="button secondary" type="button" data-zone-save-preview>Save zone</button>
-          <button class="button ghost-danger" type="button" data-zone-clear-preview>Discard</button>`
-      : `<label class="toggle-label"><input type="checkbox" data-zone-toggle="${escapeHtml(zone.id)}" ${zone.enabled !== false ? "checked" : ""}> Enabled</label>
-          <button class="button ghost-danger" type="button" data-zone-delete="${escapeHtml(zone.id)}">Delete</button>`;
-    return `<article class="resource-item${zone.preview ? " zone-preview" : ""}">
+    const enabled = zone.enabled !== false;
+    const actions = `<label class="zone-toggle${enabled ? " active" : ""}">
+        <input type="checkbox" data-zone-toggle="${escapeHtml(zone.id)}" ${enabled ? "checked" : ""}>
+        <span>${enabled ? "Active" : "Inactive"}</span>
+      </label>
+      <button class="button secondary" type="button" data-zone-edit="${escapeHtml(zone.id)}">Edit</button>
+      <button class="button ghost-danger" type="button" data-zone-delete="${escapeHtml(zone.id)}">Delete</button>`;
+    return `<article class="resource-item${String(appState.editingZoneId) === String(zone.id) ? " editing" : ""}">
       <div class="resource-heading">
         <div class="resource-title">
           <strong>${escapeHtml(zone.name || `Zone ${zone.id}`)}</strong>
@@ -2061,6 +2062,31 @@ function renderZones() {
   }).join("");
 }
 
+function updateZoneEditorPresentation() {
+  const status = $("#zone-editor-status");
+  const cancel = $("#zone-cancel");
+  const apply = $("#zone-apply");
+  const save = $("#zone-save");
+  if (!status || !cancel || !apply || !save) return;
+
+  const editing = appState.editingZoneId !== null;
+  if (appState.zonePreview && save.disabled) {
+    status.textContent = "Apply the current values to update the preview before saving.";
+  } else if (appState.zonePreview) {
+    status.textContent = editing
+      ? "Changes applied for preview. Save to update the zone."
+      : "Preview applied. Save to add the zone; it will start inactive.";
+  } else if (editing) {
+    status.textContent = "Edit the values, then apply the changes before saving.";
+  } else {
+    status.textContent = "Define a zone, then apply it.";
+  }
+  cancel.hidden = !editing && !appState.zonePreview;
+  cancel.textContent = editing ? "Cancel edit" : "Discard preview";
+  apply.textContent = editing ? "Apply changes" : "Apply zone";
+  save.textContent = editing ? "Save changes" : "Save zone";
+}
+
 async function loadZones() {
   const [zones, preview] = await Promise.all([
     api("/api/zones"),
@@ -2069,6 +2095,7 @@ async function loadZones() {
   appState.zones = normalizeList(zones, "zones");
   appState.zonePreview = preview || null;
   renderZones();
+  updateZoneEditorPresentation();
 }
 
 function setupResourceForms() {
@@ -2166,6 +2193,7 @@ function setupResourceForms() {
   const zoneForm = $("#zone-form");
   const zoneApply = $("#zone-apply");
   const zoneSave = $("#zone-save");
+  const zoneCancel = $("#zone-cancel");
   const zonePayload = () => {
     const data = new FormData(zoneForm);
     const shape = data.get("shape");
@@ -2188,6 +2216,7 @@ function setupResourceForms() {
   const zoneSignature = () => JSON.stringify(zonePayload());
   const markZoneDraftDirty = () => {
     zoneSave.disabled = !appState.zonePreview || zoneSignature() !== appState.zoneAppliedSignature;
+    updateZoneEditorPresentation();
   };
   const updateZoneDimensionFields = () => {
     const shape = $("#zone-shape").value;
@@ -2210,9 +2239,27 @@ function setupResourceForms() {
       const body = zonePayload();
       appState.zonePreview = await api("/api/zones/preview", { method: "POST", body });
       appState.zoneAppliedSignature = JSON.stringify(body);
-      zoneSave.disabled = false;
+      markZoneDraftDirty();
       renderZones();
       toast("Zone applied for preview");
+    }).catch(() => {});
+  });
+
+  zoneCancel.addEventListener("click", (event) => {
+    withBusy(event.currentTarget, async () => {
+      if (appState.zonePreview) {
+        await api("/api/zones/preview", { method: "DELETE" });
+      }
+      zoneForm.reset();
+      updateZoneDimensionFields();
+      appState.zonePreview = null;
+      appState.zoneAppliedSignature = "";
+      appState.editingZoneId = null;
+      appState.editingZoneEnabled = false;
+      zoneSave.disabled = true;
+      renderZones();
+      updateZoneEditorPresentation();
+      toast("Zone editor cleared");
     }).catch(() => {});
   });
 
@@ -2223,18 +2270,24 @@ function setupResourceForms() {
       return;
     }
     withBusy(zoneSave, async () => {
-      await api("/api/zones", {
-        method: "POST",
-        body: appState.zonePreview,
+      const editingId = appState.editingZoneId;
+      await api(editingId ? `/api/zones/${encodeURIComponent(editingId)}` : "/api/zones", {
+        method: editingId ? "PUT" : "POST",
+        body: {
+          ...zonePayload(),
+          enabled: editingId ? appState.editingZoneEnabled : false,
+        },
       });
       await api("/api/zones/preview", { method: "DELETE" });
       zoneForm.reset();
       updateZoneDimensionFields();
       appState.zonePreview = null;
       appState.zoneAppliedSignature = "";
+      appState.editingZoneId = null;
+      appState.editingZoneEnabled = false;
       zoneSave.disabled = true;
       await loadZones();
-      toast("Zone saved");
+      toast(editingId ? "Zone updated" : "Zone saved as inactive");
     }).catch(() => {});
   });
 }
@@ -2339,38 +2392,65 @@ function setupResourceEvents() {
   $("#zones-list").addEventListener("change", (event) => {
     const toggle = event.target.closest("[data-zone-toggle]");
     if (!toggle) return;
+    if (String(appState.editingZoneId) === String(toggle.dataset.zoneToggle)) {
+      appState.editingZoneEnabled = toggle.checked;
+    }
     toggle.disabled = true;
     api(`/api/zones/${encodeURIComponent(toggle.dataset.zoneToggle)}`, { method: "PATCH", body: { enabled: toggle.checked } })
-      .then(() => toast(toggle.checked ? "Zone enabled" : "Zone disabled"))
+      .then(async () => {
+        await loadZones();
+        toast(toggle.checked ? "Zone activated" : "Zone deactivated");
+      })
       .catch((error) => { toggle.checked = !toggle.checked; toast(error.message || "Unable to update zone", "error"); })
       .finally(() => { toggle.disabled = false; });
   });
   $("#zones-list").addEventListener("click", (event) => {
-    const savePreview = event.target.closest("[data-zone-save-preview]");
-    const clearPreview = event.target.closest("[data-zone-clear-preview]");
-    if (savePreview) withBusy(savePreview, async () => {
-      if (!appState.zonePreview) return;
-      await api("/api/zones", { method: "POST", body: appState.zonePreview });
-      await api("/api/zones/preview", { method: "DELETE" });
+    const edit = event.target.closest("[data-zone-edit]");
+    if (edit) withBusy(edit, async () => {
+      const zone = appState.zones.find((item) => String(item.id) === String(edit.dataset.zoneEdit));
+      if (!zone) return;
+      if (appState.zonePreview) {
+        await api("/api/zones/preview", { method: "DELETE" });
+      }
+      const center = vectorFrom(zone, "center");
+      const size = vectorFrom(zone, "size");
+      const form = $("#zone-form");
+      form.elements.name.value = zone.name || "";
+      form.elements.shape.value = zone.shape || "box";
+      form.elements.center_x.value = center.x;
+      form.elements.center_y.value = center.y;
+      form.elements.center_z.value = center.z;
+      form.elements.size_x.value = size.x ?? 0.1;
+      form.elements.size_y.value = size.y ?? 0.1;
+      form.elements.size_z.value = size.z ?? 0.1;
+      form.elements.cylinder_radius.value = zone.shape === "cylinder" ? zone.radius : 0.1;
+      form.elements.cylinder_height.value = zone.shape === "cylinder" ? zone.height : 0.2;
+      form.elements.sphere_radius.value = zone.shape === "sphere" ? zone.radius : 0.1;
+      form.elements.shape.dispatchEvent(new Event("change", { bubbles: true }));
+      appState.editingZoneId = String(zone.id);
+      appState.editingZoneEnabled = zone.enabled !== false;
       appState.zonePreview = null;
       appState.zoneAppliedSignature = "";
-      const saveButton = $("#zone-save");
-      if (saveButton) saveButton.disabled = true;
-      await loadZones();
-      toast("Zone saved");
-    }).catch(() => {});
-    if (clearPreview) withBusy(clearPreview, async () => {
-      await api("/api/zones/preview", { method: "DELETE" });
-      appState.zonePreview = null;
-      appState.zoneAppliedSignature = "";
-      const saveButton = $("#zone-save");
-      if (saveButton) saveButton.disabled = true;
+      $("#zone-save").disabled = true;
       renderZones();
-      toast("Zone preview discarded");
+      updateZoneEditorPresentation();
+      form.scrollIntoView({ behavior: "smooth", block: "start" });
     }).catch(() => {});
     const remove = event.target.closest("[data-zone-delete]");
     if (remove) withBusy(remove, async () => {
       if (!window.confirm("Delete this restricted zone?")) return;
+      if (String(appState.editingZoneId) === String(remove.dataset.zoneDelete)) {
+        if (appState.zonePreview) {
+          await api("/api/zones/preview", { method: "DELETE" });
+        }
+        appState.editingZoneId = null;
+        appState.editingZoneEnabled = false;
+        appState.zonePreview = null;
+        appState.zoneAppliedSignature = "";
+        $("#zone-form").reset();
+        $("#zone-shape").dispatchEvent(new Event("change", { bubbles: true }));
+        $("#zone-save").disabled = true;
+      }
       await api(`/api/zones/${encodeURIComponent(remove.dataset.zoneDelete)}`, { method: "DELETE" });
       await loadZones();
       toast("Zone deleted");

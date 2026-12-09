@@ -1,6 +1,8 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import mujoco
 import numpy as np
@@ -63,6 +65,52 @@ class SimulatorTests(unittest.TestCase):
         simulator._draw_base_axes_locked(rotated, camera)
         self.assertFalse(np.array_equal(upright[:110, :110], rotated[:110, :110]))
         np.testing.assert_array_equal(upright[110:], rotated[110:])
+
+    def test_cylinder_preview_and_saved_zone_render_radius_and_height_independently(self):
+        simulator = self.simulator
+        scene = mujoco.MjvScene(simulator.model, maxgeom=10)
+        zone = {
+            "name": "Cylinder dimensions",
+            "shape": "cylinder",
+            "center": {"x": 0.6, "y": 0.0, "z": 0.3},
+            "radius": 0.13,
+            "height": 0.42,
+        }
+        saved = self.repository.create("zones", zone)
+        try:
+            with patch.object(simulator, "_renderer", SimpleNamespace(scene=scene)):
+                for radius, height in ((0.13, 0.42), (0.13, 0.70), (0.24, 0.70)):
+                    with self.subTest(radius=radius, height=height):
+                        self.repository.set_preview_zone({**zone, "radius": radius, "height": height})
+                        scene.ngeom = 0
+                        simulator._append_zone_geometries_locked()
+                        self.assertEqual(scene.ngeom, 2)
+                        original, preview = scene.geoms[:2]
+                        self.assertEqual(preview.type, mujoco.mjtGeom.mjGEOM_CYLINDER)
+                        np.testing.assert_allclose(original.size, [0.13, 0.13, 0.21])
+                        np.testing.assert_allclose(preview.size, [radius, radius, height / 2])
+        finally:
+            self.repository.clear_preview_zone()
+            self.repository.delete("zones", saved["id"])
+
+    def test_sphere_and_legacy_box_keep_their_rendered_dimensions(self):
+        simulator = self.simulator
+        scene = mujoco.MjvScene(simulator.model, maxgeom=10)
+        zones = [
+            {"shape": "box", "min": [0.2, 0.1, 0.0], "max": [0.6, 0.3, 0.8]},
+            {"shape": "sphere", "center": {"x": 0.4, "y": 0.2, "z": 0.4}, "radius": 0.13},
+        ]
+        with patch.object(simulator, "_renderer", SimpleNamespace(scene=scene)):
+            with patch.object(self.repository, "enabled_zones", return_value=zones):
+                simulator._append_zone_geometries_locked()
+        self.assertEqual(scene.ngeom, 2)
+        box, sphere = scene.geoms[:2]
+        self.assertEqual(box.type, mujoco.mjtGeom.mjGEOM_BOX)
+        self.assertEqual(sphere.type, mujoco.mjtGeom.mjGEOM_SPHERE)
+        np.testing.assert_allclose(box.pos, [0.4, 0.2, 0.4])
+        np.testing.assert_allclose(sphere.pos, box.pos)
+        np.testing.assert_allclose(box.size, [0.2, 0.1, 0.4])
+        np.testing.assert_allclose(sphere.size, [0.13, 0.13, 0.13])
 
     def test_joint_target_limits_and_pd_control(self):
         target = HOME.copy()

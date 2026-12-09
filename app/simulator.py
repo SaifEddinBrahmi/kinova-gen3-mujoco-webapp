@@ -1009,13 +1009,30 @@ class Simulator:
         for zone in self.repository.enabled_zones():
             if scene.ngeom >= scene.maxgeom:
                 break
-            low = np.asarray(zone["min"], dtype=float)
-            high = np.asarray(zone["max"], dtype=float)
-            size = (high - low) / 2.0
-            position = (high + low) / 2.0
+            shape = zone.get("shape", "box")
+            if shape in ("sphere", "cylinder"):
+                center = zone["center"]
+                if isinstance(center, dict):
+                    center = [center[axis] for axis in ("x", "y", "z")]
+                position = np.asarray(center, dtype=float)
+
+            if shape == "sphere":
+                geom_type = mujoco.mjtGeom.mjGEOM_SPHERE
+                size = np.array([float(zone["radius"]), 0.0, 0.0], dtype=float)
+            elif shape == "cylinder":
+                geom_type = mujoco.mjtGeom.mjGEOM_CYLINDER
+                radius = float(zone["radius"])
+                # mjv_initGeom takes radius in slot 0 and half-height in slot 1.
+                size = np.array([radius, float(zone["height"]) / 2.0, 0.0], dtype=float)
+            else:
+                low = np.asarray(zone["min"], dtype=float)
+                high = np.asarray(zone["max"], dtype=float)
+                size = (high - low) / 2.0
+                position = (high + low) / 2.0
+                geom_type = mujoco.mjtGeom.mjGEOM_BOX
             mujoco.mjv_initGeom(
                 scene.geoms[scene.ngeom],
-                mujoco.mjtGeom.mjGEOM_BOX,
+                geom_type,
                 size,
                 position,
                 np.eye(3).reshape(9),

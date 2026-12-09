@@ -534,14 +534,18 @@
             </fieldset>
             <fieldset class="coordinate-group span-3" data-zone-dimensions="cylinder" hidden>
               <legend>Vertical cylinder dimensions (m)</legend>
-              <label>Radius<input name="cylinder_radius" type="number" min="0.001" step="0.001" value="0.1"></label>
-              <label>Height<input name="cylinder_height" type="number" min="0.001" step="0.001" value="0.2"></label>
+              <label>Radius<input name="cylinder_radius" type="number" min="0.001" step="0.001" value="0.1" required></label>
+              <label>Height<input name="cylinder_height" type="number" min="0.001" step="0.001" value="0.2" required></label>
             </fieldset>
             <fieldset class="coordinate-group span-3" data-zone-dimensions="sphere" hidden>
               <legend>Sphere dimensions (m)</legend>
               <label>Radius<input name="sphere_radius" type="number" min="0.001" step="0.001" value="0.1"></label>
             </fieldset>
+            <div class="zone-editor-feedback span-3" aria-live="polite">
+              <span id="zone-editor-status">Define a zone, then apply it.</span>
+            </div>
             <div class="zone-form-actions span-3">
+              <button id="zone-cancel" class="button secondary" type="button" hidden>Cancel edit</button>
               <button id="zone-apply" class="button secondary" type="button">Apply zone</button>
               <button id="zone-save" class="button primary" type="submit" disabled>Save zone</button>
             </div>
