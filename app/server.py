@@ -314,12 +314,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             # matcher.  "preview" is a route, not a persisted zone id.
             if parts == ["zones", "preview"]:
                 if method == "GET":
-                    return self._json(HTTPStatus.OK, self.app.repository.get_preview_zone())
+                    preview = self.app.repository.get_preview_zone()
+                    return self._json(HTTPStatus.OK, self._zone_with_warning(preview) if preview is not None else None)
                 if method == "POST":
                     body = self._normalize_zone(self._body())
-                    return self._json(
-                        HTTPStatus.OK, self.app.repository.set_preview_zone(body)
-                    )
+                    preview = self.app.repository.set_preview_zone(body)
+                    return self._json(HTTPStatus.OK, self._zone_with_warning(preview))
                 if method == "DELETE":
                     self.app.repository.clear_preview_zone()
                     return self._json(HTTPStatus.OK, {"cleared": True})
@@ -354,6 +354,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                     body = self._complete_snapshot(body)
                 elif kind == "zones":
                     body = self._normalize_zone(body)
+                    with self.app.simulator.zone_activation_guard() as validate:
+                        zone = repository.create(kind, body, validate_candidate=validate)
+                    return self._json(HTTPStatus.CREATED, self._zone_with_warning(zone))
                 return self._json(HTTPStatus.CREATED, repository.create(kind, body))
             return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
         item_id = parts[1]
@@ -375,6 +378,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if kind == "zones" and ("center" in body or "size" in body):
                 current = repository.get(kind, item_id)
                 shape = body.get("shape", current.get("shape", "box"))
+                body["shape"] = shape
                 if shape == "box" and ("center" not in body or "size" not in body):
                     center = current.get("center")
                     size = current.get("size")
@@ -388,11 +392,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                 body = self._normalize_zone(body)
             if method == "PUT" and "name" not in body:
                 raise RepositoryError("name is required")
+            if kind == "zones":
+                with self.app.simulator.zone_activation_guard() as validate:
+                    zone = repository.update(kind, item_id, body, validate_candidate=validate)
+                return self._json(HTTPStatus.OK, self._zone_with_warning(zone))
             return self._json(HTTPStatus.OK, repository.update(kind, item_id, body))
         if method == "DELETE":
             repository.delete(kind, item_id)
             return self._json(HTTPStatus.OK, {"deleted": item_id})
         return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
+
+    def _zone_with_warning(self, zone: dict[str, Any]) -> dict[str, Any]:
+        return {**zone, "warning": self.app.simulator.zone_overlap_warning(zone)}
 
     def _complete_snapshot(self, body: dict[str, Any]) -> dict[str, Any]:
         result = dict(body)

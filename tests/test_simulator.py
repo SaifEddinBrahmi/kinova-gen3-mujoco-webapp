@@ -1,13 +1,15 @@
 import tempfile
 import unittest
 from pathlib import Path
+from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import mujoco
 import numpy as np
 
 from simulation.kinova_webapp.app.repository import Repository
+from simulation.kinova_webapp.app.server import ApiHandler
 from simulation.kinova_webapp.app.simulator import (
     DEFAULT_PERCEPTION_CONFIG,
     HOME,
@@ -101,7 +103,7 @@ class SimulatorTests(unittest.TestCase):
             {"shape": "sphere", "center": {"x": 0.4, "y": 0.2, "z": 0.4}, "radius": 0.13},
         ]
         with patch.object(simulator, "_renderer", SimpleNamespace(scene=scene)):
-            with patch.object(self.repository, "enabled_zones", return_value=zones):
+            with patch.object(self.repository, "display_zones", return_value=zones):
                 simulator._append_zone_geometries_locked()
         self.assertEqual(scene.ngeom, 2)
         box, sphere = scene.geoms[:2]
@@ -111,6 +113,74 @@ class SimulatorTests(unittest.TestCase):
         np.testing.assert_allclose(sphere.pos, box.pos)
         np.testing.assert_allclose(box.size, [0.2, 0.1, 0.4])
         np.testing.assert_allclose(sphere.size, [0.13, 0.13, 0.13])
+
+    def test_zone_api_previews_tcp_overlap_but_blocks_activation_and_active_edits(self):
+        simulator = self.simulator
+        handler = object.__new__(ApiHandler)
+        handler.server = SimpleNamespace(simulator=simulator, repository=self.repository)
+        handler._json = Mock()
+        handler._error = Mock()
+        handler._body = Mock()
+        tcp = simulator.state()["tcp"]["position"]
+        xyz = lambda values: dict(zip(("x", "y", "z"), values))
+        draft = {"name": "Tool overlap", "shape": "sphere", "center": xyz(tcp), "radius": 0.03}
+        saved = []
+
+        def request(method, path, body):
+            handler._json.reset_mock()
+            handler._error.reset_mock()
+            handler._body.return_value = body
+            handler._route(method, path)
+
+        try:
+            request("POST", "/api/zones/preview", draft)
+            status, preview = handler._json.call_args.args
+            self.assertEqual(status, HTTPStatus.OK)
+            self.assertIn("tool center point", preview["warning"])
+            self.assertIsNone(self.repository.first_path_violation([tcp]))
+
+            request("POST", "/api/zones", draft)
+            self.assertEqual(handler._error.call_args.args[0], HTTPStatus.BAD_REQUEST)
+            request("POST", "/api/zones", {**draft, "enabled": False})
+            saved.append(handler._json.call_args.args[1])
+            unsafe = f"/api/zones/{saved[-1]['id']}"
+            request("PATCH", unsafe, {"enabled": True})
+            self.assertIn("tool center point", handler._error.call_args.args[1])
+            self.assertFalse(self.repository.get("zones", saved[-1]["id"])["enabled"])
+
+            table = {
+                "name": "TP1 table", "shape": "box", "center": xyz([0.5, 0, 0]),
+                "size": xyz([1.0, 0.625, 0.04]), "enabled": False,
+            }
+            request("POST", "/api/zones", table)
+            saved.append(handler._json.call_args.args[1])
+            safe = f"/api/zones/{saved[-1]['id']}"
+            request("PATCH", safe, {"enabled": True})
+            self.assertTrue(handler._json.call_args.args[1]["enabled"])
+            self.assertIn("may overlap", handler._json.call_args.args[1]["warning"])
+            request("PUT", safe, {**draft, "enabled": True})
+            self.assertEqual(handler._error.call_args.args[0], HTTPStatus.BAD_REQUEST)
+            self.assertEqual(self.repository.get("zones", saved[-1]["id"])["shape"], "box")
+        finally:
+            self.repository.clear_preview_zone()
+            for item in saved:
+                self.repository.delete("zones", item["id"])
+
+    def test_zone_cannot_activate_in_pending_tcp_path(self):
+        simulator = self.simulator
+        goal = HOME.copy()
+        goal[0] += 0.4
+        state = simulator.set_joint_targets(goal)
+        tcp_target = state["tcp_target"]["position"]
+        zone = {
+            "name": "Target overlap", "shape": "sphere", "center": tcp_target,
+            "radius": 0.015, "enabled": True,
+        }
+        self.assertGreater(np.linalg.norm(np.asarray(state["tcp"]["position"]) - tcp_target), 0.015)
+        with simulator.zone_activation_guard() as validate:
+            with self.assertRaisesRegex(MotionRejected, "moving through"):
+                self.repository.create("zones", zone, validate_candidate=validate)
+        self.assertEqual(self.repository.list("zones"), [])
 
     def test_joint_target_limits_and_pd_control(self):
         target = HOME.copy()

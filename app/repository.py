@@ -9,7 +9,7 @@ import threading
 import uuid
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 KINDS = ("actions", "sequences", "zones")
@@ -78,6 +78,18 @@ def _zone_center(zone: dict[str, Any]) -> list[float]:
     if isinstance(center, dict):
         return [float(center[axis]) for axis in ("x", "y", "z")]
     return [float(value) for value in center]
+
+
+def zone_overlaps_bounds(zone: dict[str, Any], low: Iterable[float], high: Iterable[float]) -> bool:
+    """Test a zone against a robot geometry's world-aligned bounding box."""
+    lo, hi = list(low), list(high)
+    if zone.get("shape", "box") == "box":
+        return all(lo[i] <= zone["max"][i] and hi[i] >= zone["min"][i] for i in range(3))
+    center = _zone_center(zone)
+    gap = [max(lo[i] - center[i], center[i] - hi[i], 0.0) for i in range(3)]
+    if zone["shape"] == "cylinder":
+        return gap[2] <= zone["height"] / 2 and sum(d * d for d in gap[:2]) <= zone["radius"] ** 2
+    return sum(d * d for d in gap) <= zone["radius"] ** 2
 
 
 def _segment_intersects_cylinder(a: list[float], b: list[float], zone: dict[str, Any]) -> bool:
@@ -326,7 +338,9 @@ class Repository:
                     return deepcopy(item)
         raise KeyError(item_id)
 
-    def create(self, kind: str, item: dict[str, Any]) -> dict[str, Any]:
+    def create(
+        self, kind: str, item: dict[str, Any], *, validate_candidate: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         self._require_kind(kind)
         value = self._validate(kind, item)
         item_id = item.get("id")
@@ -337,11 +351,16 @@ class Repository:
             if any(v.get("id") == value["id"] for v in self._data[kind]):
                 raise RepositoryError("id already exists")
             self._validate_references(kind, value)
+            if validate_candidate is not None:
+                validate_candidate(value)
             self._data[kind].append(value)
             self._save()
             return deepcopy(value)
 
-    def update(self, kind: str, item_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+    def update(
+        self, kind: str, item_id: str, changes: dict[str, Any], *,
+        validate_candidate: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         self._require_kind(kind)
         with self._lock:
             for index, current in enumerate(self._data[kind]):
@@ -352,6 +371,8 @@ class Repository:
                     value = self._validate(kind, merged)
                     value["id"] = item_id
                     self._validate_references(kind, value)
+                    if validate_candidate is not None:
+                        validate_candidate(value)
                     self._data[kind][index] = value
                     self._save()
                     return deepcopy(value)
@@ -378,16 +399,21 @@ class Repository:
 
     def enabled_zones(self) -> list[dict[str, Any]]:
         with self._lock:
-            zones = [deepcopy(zone) for zone in self._data["zones"] if zone.get("enabled", True)]
-            if self._preview_zone is not None and self._preview_zone.get("enabled", True):
+            return [deepcopy(zone) for zone in self._data["zones"] if zone.get("enabled", True)]
+
+    def display_zones(self) -> list[dict[str, Any]]:
+        with self._lock:
+            zones = self.enabled_zones()
+            if self._preview_zone is not None:
                 zones.append(deepcopy(self._preview_zone))
             return zones
 
     def set_preview_zone(self, item: dict[str, Any]) -> dict[str, Any]:
-        """Activate one non-persistent zone while the operator edits it."""
+        """Display a non-persistent zone without applying motion restrictions."""
         value = self._validate("zones", item)
         value["id"] = PREVIEW_ZONE_ID
         value["preview"] = True
+        value["enabled"] = False
         with self._lock:
             self._preview_zone = value
             return deepcopy(value)

@@ -6,6 +6,7 @@ import math
 import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -17,9 +18,9 @@ import numpy as np
 import yaml
 
 try:  # Support both `python server.py` and package-style test imports.
-    from .repository import Repository
+    from .repository import Repository, point_in_zone, segment_intersects_zone, zone_overlaps_bounds
 except ImportError:
-    from repository import Repository
+    from repository import Repository, point_in_zone, segment_intersects_zone, zone_overlaps_bounds
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -274,6 +275,15 @@ class Simulator:
         )
         self._tcp_body = self._id(mujoco.mjtObj.mjOBJ_BODY, "end_effector_link")
         self._base_body = self._id(mujoco.mjtObj.mjOBJ_BODY, "base_link")
+        # Restrict the overlap warning to visible geometry on the robot subtree.
+        robot_bodies = {self._base_body}
+        for body in range(self._base_body + 1, self.model.nbody):
+            if self.model.body_parentid[body] in robot_bodies:
+                robot_bodies.add(body)
+        self._robot_visual_geoms = [
+            geom for geom in range(self.model.ngeom)
+            if self.model.geom_bodyid[geom] in robot_bodies and self.model.geom_group[geom] < 3
+        ]
         self._gripper_actuator = self._id(
             mujoco.mjtObj.mjOBJ_ACTUATOR, "robotiq_85_left_knuckle_joint_motor"
         )
@@ -1006,7 +1016,7 @@ class Simulator:
         if self.repository is None or self._renderer is None:
             return
         scene = self._renderer.scene
-        for zone in self.repository.enabled_zones():
+        for zone in self.repository.display_zones():
             if scene.ngeom >= scene.maxgeom:
                 break
             shape = zone.get("shape", "box")
@@ -1036,9 +1046,49 @@ class Simulator:
                 size,
                 position,
                 np.eye(3).reshape(9),
-                np.array([0.75, 0.12, 0.12, 0.28], dtype=np.float32),
+                np.array(
+                    [0.95, 0.55, 0.08, 0.27] if zone.get("preview") else [0.75, 0.12, 0.12, 0.28],
+                    dtype=np.float32,
+                ),
             )
             scene.ngeom += 1
+
+    def zone_overlap_warning(self, zone: dict[str, Any], *, tcp_position=None) -> str | None:
+        with self._lock:
+            tcp = self._tcp_pose_locked()[0] if tcp_position is None else tcp_position
+            if point_in_zone(tcp, {**zone, "enabled": True}):
+                return "The tool center point is inside this zone. Move the robot or adjust the zone before activating it."
+            for geom in self._robot_visual_geoms:
+                if self.model.geom_rgba[geom, 3] <= 0:
+                    continue
+                rotation = self.data.geom_xmat[geom].reshape(3, 3)
+                bounds = self.model.geom_aabb[geom]
+                center = self.data.geom_xpos[geom] + rotation @ bounds[:3]
+                half = np.abs(rotation) @ bounds[3:]
+                if zone_overlaps_bounds(zone, center - half, center + half):
+                    return "This zone may overlap part of the robot. Motion protection checks only the tool center point."
+            return None
+
+    @contextmanager
+    def zone_activation_guard(self, *, external_tcp=None, external=False):
+        """Check and save under the simulator lock, before the next motion step."""
+        with self._lock:
+            def validate(zone: dict[str, Any]) -> None:
+                if not zone.get("enabled", True):
+                    return
+                if external and external_tcp is None:
+                    raise MotionRejected("The tool position is unavailable. Wait for the simulator before activating a zone.")
+                tcp = external_tcp if external else self._tcp_pose_locked()[0]
+                if point_in_zone(tcp, zone):
+                    raise MotionRejected(
+                        "The tool center point is inside this zone. Move the robot or adjust the zone before activating it."
+                    )
+                current = self.data.qpos[self._qpos].copy()
+                if not external and not np.allclose(current, self._goal, atol=1e-8, rtol=0.0):
+                    path = self._joint_path_positions_locked(current, self._goal)
+                    if any(segment_intersects_zone(a, b, zone) for a, b in zip(path, path[1:])):
+                        raise MotionRejected("The tool is moving through this zone. Stop or wait for the motion before activating it.")
+            yield validate
 
     @staticmethod
     def _calibration_transform_summary(matrix: np.ndarray | None) -> dict[str, Any] | None:
