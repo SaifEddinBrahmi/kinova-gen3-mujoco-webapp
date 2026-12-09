@@ -4,24 +4,25 @@ Standalone MuJoCo teaching application for the Kinova Gen3 and Robotiq 2F-85.
 
 ## Quick start
 
-From `/home/saif/devel`:
+From the simulator folder (the one containing `run.sh`):
 
 ```bash
-cd simulation/kinova_webapp
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-cd /home/saif/devel
-simulation/kinova_webapp/run.sh --mode s1
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+./run.sh --mode s1
 ```
 
 Open `http://127.0.0.1:8090`.
 
 Use `--mode s2` for the vision teaching tasks. Use `--backend mc_rtc` when the
-same web interface must drive the isolated mc_rtc QP simulation.
+same web interface must drive the isolated mc_rtc QP simulation. The default
+kinematic backend uses bundled assets and does not require ROS 2.
 
 ## Folder map
 
 - `app/`: Python server, simulator, repository, and mc_rtc gateway.
+- `assets/kinova_gen3/`: teaching model, STL meshes, and ChArUco images.
 - `frontend/`: browser interface and Code Lab.
 - `controller/`: simulation-only mc_rtc controller source and local build.
 - `config/`: simulation controller configuration.

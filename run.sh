@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-APP="${ROOT}/simulation/kinova_webapp"
+APP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${APP}/../.." && pwd)"
 
 BACKEND="${KINOVA_SIM_BACKEND:-kinematic}"
 MODE="${KINOVA_SIM_MODE:-s2}"

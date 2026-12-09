@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-os.environ.setdefault("MUJOCO_GL", "egl")
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("MUJOCO_GL", "egl")
 
 import cv2
 import mujoco
@@ -23,11 +25,20 @@ except ImportError:
     from repository import Repository, point_in_zone, segment_intersects_zone, zone_overlaps_bounds
 
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-MODEL_PATH = REPO_ROOT / "src/mc_mujoco/robots/kinova_default/xml/gen3_7dof_tp_sim.xml"
-CALIBRATION_PATH = (
-    REPO_ROOT / "calibration/charuco/results/kinova_realsense_eye_on_base.calib"
-)
+APP_ROOT = Path(__file__).resolve().parent.parent
+MODEL_ASSETS = APP_ROOT / "assets" / "kinova_gen3"
+MODEL_PATH = MODEL_ASSETS / "xml" / "gen3_7dof_tp_sim.xml"
+
+
+def _default_calibration_path() -> Path | None:
+    if configured := os.environ.get("KINOVA_SIM_CALIBRATION"):
+        return Path(configured).expanduser().resolve()
+    # Keep the existing override in the full workspace; a standalone copy
+    # uses the virtual camera pose from the bundled XML.
+    if APP_ROOT.parent.name == "simulation":
+        return APP_ROOT.parent.parent / "calibration/charuco/results/kinova_realsense_eye_on_base.calib"
+    return None
+
 JOINT_NAMES = tuple(f"joint_{index}" for index in range(1, 8))
 GRIPPER_JOINTS = (
     ("robotiq_85_left_knuckle_joint", 1.0),
@@ -136,6 +147,7 @@ class Simulator:
         repository: Repository | None = None,
         *,
         model_path: str | Path = MODEL_PATH,
+        calibration_path: str | Path | None = None,
         autostart: bool = True,
         render_size: tuple[int, int] = (640, 480),
         mode: str = "s2",
@@ -162,7 +174,7 @@ class Simulator:
         # The board belongs to the calibration lesson only. Keep it out of the
         # normal S2 workcell until the student opens that section.
         self._set_charuco_visibility(False)
-        self._calibration_path = CALIBRATION_PATH
+        self._calibration_path = Path(calibration_path).resolve() if calibration_path is not None else _default_calibration_path()
         self._calibration_loaded = False
         self._camera_link_position = np.zeros(3)
         self._camera_link_quaternion = np.array([1.0, 0.0, 0.0, 0.0])
@@ -172,7 +184,7 @@ class Simulator:
         if camera_body >= 0:
             self._camera_link_position = self.model.body_pos[camera_body].copy()
             self._camera_link_quaternion = self.model.body_quat[camera_body].copy()
-            if self._calibration_path.exists():
+            if self._calibration_path is not None and self._calibration_path.is_file():
                 try:
                     position, quaternion = _load_eye_to_hand_pose(
                         self._calibration_path
@@ -182,7 +194,7 @@ class Simulator:
                     self._camera_link_position = position
                     self._camera_link_quaternion = quaternion
                     self._calibration_loaded = True
-                except (KeyError, TypeError, ValueError, yaml.YAMLError):
+                except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError):
                     # Keep the XML fallback pose so the teaching simulator is
                     # still usable when a calibration file is incomplete.
                     pass
@@ -1574,7 +1586,7 @@ class Simulator:
                     "frame": "camera_link",
                     "position": self._camera_link_position.tolist(),
                     "quaternion_wxyz": self._camera_link_quaternion.tolist(),
-                    "calibration_file": str(self._calibration_path),
+                    "calibration_file": str(self._calibration_path) if self._calibration_path is not None else None,
                     "calibration_loaded": self._calibration_loaded,
                 },
                 "calibration": self.calibration_state(),

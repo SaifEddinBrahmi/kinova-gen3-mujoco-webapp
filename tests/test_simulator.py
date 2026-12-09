@@ -501,13 +501,23 @@ class SimulatorTests(unittest.TestCase):
             self.simulator.calibration_capture()
 
     def test_perception_camera_uses_active_calibration(self):
-        camera = self.simulator.state()["perception_camera"]
-        self.assertEqual(camera["model"], "Intel RealSense D435")
-        self.assertTrue(camera["calibration_loaded"])
-        np.testing.assert_allclose(
-            camera["position"],
-            [1.2151744950002032, 0.05316367233025318, 1.0346371723559613],
-        )
+        calibration = Path(__file__).with_name("fixtures") / "eye_to_hand.calib"
+        with Simulator(autostart=False, calibration_path=calibration) as simulator:
+            camera = simulator.state()["perception_camera"]
+            self.assertEqual(camera["model"], "Intel RealSense D435")
+            self.assertTrue(camera["calibration_loaded"])
+            np.testing.assert_allclose(camera["position"], [1.125, -0.05, 1.025])
+            np.testing.assert_allclose(camera["quaternion_wxyz"], [1, 0, 0, 0])
+
+    def test_virtual_camera_defaults_to_the_model_without_calibration_file(self):
+        calibration = Path(self.temporary.name) / "not-installed.calib"
+        with Simulator(autostart=False, calibration_path=calibration) as simulator:
+            camera = simulator.state()["perception_camera"]
+            self.assertFalse(camera["calibration_loaded"])
+            model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
+            camera_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "d435_camera_link")
+            np.testing.assert_allclose(camera["position"], model.body_pos[camera_id])
+            np.testing.assert_allclose(camera["quaternion_wxyz"], model.body_quat[camera_id])
 
     def test_classroom_modes_gate_vision_without_changing_motion(self):
         initial_targets = self.simulator.state()["joint_targets"]

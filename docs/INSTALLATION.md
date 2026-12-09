@@ -106,32 +106,26 @@ pipeline, RTMPose pipeline, or any real-robot configuration.
 
 ## Start
 
-On a new computer, create a dedicated environment once:
+On a new Linux computer, open a terminal in the folder containing `run.sh`.
+The kinematic backend loads its model and meshes from `assets/kinova_gen3/`;
+it does not require the parent workspace or ROS 2.
 
 ```bash
-cd /home/saif/devel/simulation/kinova_webapp
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+./run.sh --backend kinematic --mode s1
 ```
 
-The launcher uses `python3` by default. Activate the environment before launch
-when the packages are not installed system-wide:
-
-```bash
-source simulation/kinova_webapp/.venv/bin/activate
-```
-
-```bash
-cd /home/saif/devel
-chmod +x simulation/kinova_webapp/run.sh
-simulation/kinova_webapp/run.sh
-```
+For S2, the standalone simulator uses the virtual camera pose from the
+bundled model. Set `KINOVA_SIM_CALIBRATION` to an eye-to-hand calibration
+file if you need to override it.
 
 Open <http://127.0.0.1:8090>. To allow another laptop on the same trusted
 network to open the simulator UI:
 
 ```bash
-KINOVA_SIM_HOST=0.0.0.0 simulation/kinova_webapp/run.sh
+./run.sh --backend kinematic --mode s1 --host 0.0.0.0
 ```
 
 Then open `http://ROBOT_PC_IP:8090` from the student laptop. This exposes only
