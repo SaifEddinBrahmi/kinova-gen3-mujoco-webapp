@@ -70,17 +70,17 @@ from urllib.parse import unquote, urlsplit
 try:  # Support both `python server.py` and package-style imports.
     from .repository import HOME_ACTION_ID, KINDS, Repository, RepositoryError
     from .mc_rtc_backend import McRtcBackend, McRtcBridgeError
-    from .simulator import MotionRejected, Simulator
+    from .simulator import MODEL_ASSETS, MotionRejected, Simulator
 except ImportError:
     from repository import HOME_ACTION_ID, KINDS, Repository, RepositoryError
     from mc_rtc_backend import McRtcBackend, McRtcBridgeError
-    from simulator import MotionRejected, Simulator
+    from simulator import MODEL_ASSETS, MotionRejected, Simulator
 
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = APP_ROOT / "frontend"
 DEFAULT_DATA = APP_ROOT / "var" / "state.json"
-BOARD_IMAGE = APP_ROOT.parent.parent / "calibration/charuco/board/charuco_7x5_35mm_26mm_dict5x5_1000_600dpi.png"
+BOARD_IMAGE = MODEL_ASSETS / "textures" / "charuco_7x5_35mm_26mm_dict5x5_1000_600dpi.png"
 LOGGER = logging.getLogger("kinova_webapp.server")
 
 
