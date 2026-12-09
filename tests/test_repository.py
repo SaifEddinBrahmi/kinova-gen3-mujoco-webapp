@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from simulation.kinova_webapp.app.repository import (
+    PREVIEW_ZONE_ID,
     Repository,
     RepositoryError,
     point_in_zone,
@@ -20,6 +21,20 @@ class RepositoryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_saving_two_zone_previews_assigns_distinct_ids(self):
+        zone_ids = []
+        for name in ("Wall", "Table"):
+            preview = self.repository.set_preview_zone(
+                {"name": name, "min": [0.0, 0.0, 0.0], "max": [0.1, 0.1, 0.1]}
+            )
+            saved = self.repository.create("zones", {**preview, "enabled": False})
+            self.repository.clear_preview_zone()
+            self.assertNotEqual(saved["id"], PREVIEW_ZONE_ID)
+            self.assertNotIn("preview", saved)
+            self.assertFalse(saved["enabled"])
+            zone_ids.append(saved["id"])
+        self.assertEqual(len(set(zone_ids)), 2)
 
     def test_crud_persists_and_returns_copies(self):
         action = self.repository.create(

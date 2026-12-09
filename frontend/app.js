@@ -9,6 +9,8 @@ const appState = {
   zones: [],
   zonePreview: null,
   zoneAppliedSignature: "",
+  editingZoneId: null,
+  editingZoneEnabled: false,
   perception: {},
   calibration: {},
   mode: "s2",
@@ -18,6 +20,7 @@ const appState = {
   sequenceSteps: [],
   editingActionId: null,
   editingAction: null,
+  actionEditBaseline: null,
   editingSequenceId: null,
   frameTimer: null,
   stateTimer: null,
@@ -135,8 +138,7 @@ function jointLimit(index) {
   return appState.robot.joint_limits?.[index] || null;
 }
 
-function internalJointAngle(index, displayed) {
-  const reference = getJointTargets()[index];
+function internalJointAngle(index, displayed, reference = getJointTargets()[index]) {
   const candidate = nearestEquivalentAngle(displayed, reference);
   const limit = jointLimit(index);
   if (!limit) return candidate;
@@ -295,6 +297,7 @@ function renderRobotState() {
   $$("[data-manual-motion]").forEach((control) => {
     control.disabled = motionIsRunning() || control.dataset.pending === "true";
   });
+  syncMotionSpeed();
   if (motionIsRunning() && $("#joint-dial-dialog").open) {
     $("#joint-dial-dialog").close();
   }
@@ -1346,11 +1349,27 @@ function quaternionToEulerDegrees(quaternion = [1, 0, 0, 0]) {
   let [w, x, y, z] = quaternion.map(Number);
   const norm = Math.hypot(w, x, y, z) || 1;
   [w, x, y, z] = [w / norm, x / norm, y / norm, z / norm];
-  const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
   const pitchInput = Math.max(-1, Math.min(1, 2 * (w * y - z * x)));
+  if (Math.abs(pitchInput) >= 1 - 1e-12) {
+    // At vertical pitch only the combined roll/yaw is observable. Use yaw = 0.
+    const roll = 2 * Math.atan2(x, w) * 180 / Math.PI;
+    return [displayAngle(roll + 180) - 180, Math.sign(pitchInput) * 90, 0];
+  }
+  const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
   const pitch = Math.asin(pitchInput);
   const yaw = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
   return [roll, pitch, yaw].map((value) => value * 180 / Math.PI);
+}
+
+function syncMotionSpeed({ force = false } = {}) {
+  const slider = $("#speed-slider");
+  const scale = appState.robot.speed_scale;
+  const available = appState.robot.backend !== "mc_rtc" && Number.isFinite(scale);
+  slider.disabled = !available || motionIsRunning() || slider.dataset.pending === "true";
+  if (!force && (slider.dataset.pending === "true" || slider.matches(":active"))) return;
+  const percent = available ? Math.round(scale * 100) : null;
+  if (available) slider.value = String(percent);
+  $("#speed-value").textContent = available ? `${percent}%` : "—";
 }
 
 function setupActionDraftControls() {
@@ -1387,11 +1406,19 @@ function setupActionDraftControls() {
     }
   });
   $("#speed-slider").addEventListener("input", (event) => { $("#speed-value").textContent = `${event.target.value}%`; });
-  $("#speed-slider").addEventListener("change", (event) => {
-    api("/api/speed", {
-      method: "POST",
-      body: { scale: Number(event.target.value) / 100 },
-    }).catch((error) => toast(error.message || "Unable to change speed", "error"));
+  $("#speed-slider").addEventListener("change", async (event) => {
+    const slider = event.currentTarget;
+    const scale = Number(slider.value) / 100;
+    try {
+      await withBusy(slider, async () => {
+        const state = await api("/api/speed", { method: "POST", body: { scale } });
+        appState.robot.speed_scale = state.speed_scale;
+      });
+    } catch (_) {
+      await refreshState();
+    } finally {
+      syncMotionSpeed({ force: true });
+    }
   });
 
   let holdDelay;
@@ -1476,20 +1503,39 @@ function actionEditorPayload() {
     }
     return input.valueAsNumber;
   };
+  const unchanged = (input, value) => appState.actionEditBaseline?.get(input) === value;
   if (type === "joint") {
     payload.joints = $$('[data-joint-input]').map((input) => {
       const index = Number(input.dataset.jointInput);
-      return internalJointAngle(index, draftValue(input)) * Math.PI / 180;
+      const degrees = draftValue(input);
+      const saved = appState.editingAction?.joints?.[index];
+      if (Number.isFinite(saved)) {
+        return unchanged(input, degrees) ? saved : internalJointAngle(index, degrees, saved * 180 / Math.PI) * Math.PI / 180;
+      }
+      return internalJointAngle(index, degrees) * Math.PI / 180;
     });
   } else if (type === "cartesian") {
-    const value = (axis) => draftValue($(`[data-axis-input="${axis}"]`));
-    payload.position = [value("x") / 1000, value("y") / 1000, value("z") / 1000];
-    payload.quaternion = eulerDegreesToQuaternion(
-      value("roll"), value("pitch"), value("yaw"),
-    );
+    const axisInput = (axis) => $(`[data-axis-input="${axis}"]`);
+    payload.position = ["x", "y", "z"].map((axis, index) => {
+      const input = axisInput(axis);
+      const millimetres = draftValue(input);
+      const saved = appState.editingAction?.position?.[index];
+      return Number.isFinite(saved) && unchanged(input, millimetres) ? saved : millimetres / 1000;
+    });
+    const rotationInputs = ["roll", "pitch", "yaw"].map(axisInput);
+    const angles = rotationInputs.map(draftValue);
+    const savedRotation = appState.editingAction?.quaternion;
+    if (rotationInputs.every((input, index) => unchanged(input, angles[index]))) {
+      if (Array.isArray(savedRotation)) payload.quaternion = savedRotation.slice();
+    } else {
+      payload.quaternion = eulerDegreesToQuaternion(...angles);
+    }
   } else if (type === "pick_place") {
     const value = (name) => readNumber(form.elements[name].value, NaN);
-    const millimetres = (names) => names.map((name) => value(name) / 1000);
+    const millimetres = (names, saved) => names.map((name, index) => {
+      const current = value(name);
+      return Number.isFinite(saved?.[index]) && unchanged(form.elements[name], current) ? saved[index] : current / 1000;
+    });
     const orientation = eulerDegreesToQuaternion(
       value("grasp_roll"), value("grasp_pitch"), value("grasp_yaw"),
     );
@@ -1504,15 +1550,21 @@ function actionEditorPayload() {
     if (open < 0 || open > 1 || close < 0 || close > 1) {
       throw new Error("Gripper commands must be between 0 and 1");
     }
-    payload.pregrasp_position = millimetres(["pregrasp_x", "pregrasp_y", "pregrasp_z"]);
-    payload.grasp_position = millimetres(["grasp_x", "grasp_y", "grasp_z"]);
-    payload.pregrasp_quaternion = orientation;
-    payload.grasp_quaternion = orientation;
-    payload.destination_offset = millimetres(["offset_x", "offset_y", "offset_z"]);
-    payload.open = open;
-    payload.close = close;
+    const saved = appState.editingAction;
+    const sameOrientation = ["grasp_roll", "grasp_pitch", "grasp_yaw"]
+      .every((name) => unchanged(form.elements[name], value(name)));
+    payload.pregrasp_position = millimetres(["pregrasp_x", "pregrasp_y", "pregrasp_z"], saved?.pregrasp_position);
+    payload.grasp_position = millimetres(["grasp_x", "grasp_y", "grasp_z"], saved?.grasp_position);
+    payload.pregrasp_quaternion = sameOrientation && saved?.pregrasp_quaternion ? saved.pregrasp_quaternion.slice() : orientation;
+    payload.grasp_quaternion = sameOrientation && saved?.grasp_quaternion ? saved.grasp_quaternion.slice() : orientation;
+    payload.destination_offset = millimetres(["offset_x", "offset_y", "offset_z"], saved?.destination_offset);
+    payload.open = Number.isFinite(saved?.open) && unchanged(form.elements.open_command, open) ? saved.open : open;
+    payload.close = Number.isFinite(saved?.close) && unchanged(form.elements.close_command, close) ? saved.close : close;
   } else {
-    payload.gripper = draftValue($("#gripper-input"));
+    const input = $("#gripper-input");
+    const target = draftValue(input);
+    const saved = appState.editingAction?.gripper;
+    payload.gripper = Number.isFinite(saved) && unchanged(input, target) ? saved : target;
   }
   return payload;
 }
@@ -1562,6 +1614,7 @@ function openActionEditor(type) {
   const form = $("#action-form");
   appState.editingActionId = null;
   appState.editingAction = null;
+  appState.actionEditBaseline = null;
   const cartesian = type === "cartesian";
   const gripperOnly = type === "gripper";
   const pickPlace = type === "pick_place";
@@ -1654,6 +1707,9 @@ function editAction(actionId) {
     $("#gripper-input").value = formatNumber(target, 2);
     $("#gripper-slider").value = String(target);
   }
+  appState.actionEditBaseline = new Map(
+    $$('input[type="number"]', form).map((input) => [input, input.valueAsNumber]),
+  );
   window.setTimeout(() => form.elements.name.focus(), 0);
 }
 
@@ -1664,6 +1720,7 @@ function closeActionEditor() {
   form.elements.name.value = "";
   appState.editingActionId = null;
   appState.editingAction = null;
+  appState.actionEditBaseline = null;
   $("button[type='submit']", form).textContent = "Save action";
   $("#action-editor-preview").hidden = false;
   updateBaseAxesControls();
@@ -1968,9 +2025,7 @@ function vectorFrom(zone, name) {
 
 function renderZones() {
   const list = $("#zones-list");
-  const zones = appState.zonePreview
-    ? [{ ...appState.zonePreview, preview: true }, ...appState.zones]
-    : appState.zones;
+  const zones = appState.zones;
   if (!zones.length) {
     list.innerHTML = '<div class="empty-state">No restricted zones</div>';
     return;
@@ -1988,13 +2043,14 @@ function renderZones() {
       const size = vectorFrom(zone, "size");
       dimensions = `Size ${formatNumber(size.x, 3)} × ${formatNumber(size.y, 3)} × ${formatNumber(size.z, 3)} m`;
     }
-    const actions = zone.preview
-      ? `<span class="resource-status preview-status">Preview</span>
-          <button class="button secondary" type="button" data-zone-save-preview>Save zone</button>
-          <button class="button ghost-danger" type="button" data-zone-clear-preview>Discard</button>`
-      : `<label class="toggle-label"><input type="checkbox" data-zone-toggle="${escapeHtml(zone.id)}" ${zone.enabled !== false ? "checked" : ""}> Enabled</label>
-          <button class="button ghost-danger" type="button" data-zone-delete="${escapeHtml(zone.id)}">Delete</button>`;
-    return `<article class="resource-item${zone.preview ? " zone-preview" : ""}">
+    const enabled = zone.enabled !== false;
+    const actions = `<label class="zone-toggle${enabled ? " active" : ""}">
+        <input type="checkbox" data-zone-toggle="${escapeHtml(zone.id)}" ${enabled ? "checked" : ""}>
+        <span>${enabled ? "Active" : "Inactive"}</span>
+      </label>
+      <button class="button secondary" type="button" data-zone-edit="${escapeHtml(zone.id)}">Edit</button>
+      <button class="button ghost-danger" type="button" data-zone-delete="${escapeHtml(zone.id)}">Delete</button>`;
+    return `<article class="resource-item${String(appState.editingZoneId) === String(zone.id) ? " editing" : ""}">
       <div class="resource-heading">
         <div class="resource-title">
           <strong>${escapeHtml(zone.name || `Zone ${zone.id}`)}</strong>
@@ -2006,6 +2062,31 @@ function renderZones() {
   }).join("");
 }
 
+function updateZoneEditorPresentation() {
+  const status = $("#zone-editor-status");
+  const cancel = $("#zone-cancel");
+  const apply = $("#zone-apply");
+  const save = $("#zone-save");
+  if (!status || !cancel || !apply || !save) return;
+
+  const editing = appState.editingZoneId !== null;
+  if (appState.zonePreview && save.disabled) {
+    status.textContent = "Apply the current values to update the preview before saving.";
+  } else if (appState.zonePreview) {
+    status.textContent = editing
+      ? "Changes applied for preview. Save to update the zone."
+      : "Preview applied. Save to add the zone; it will start inactive.";
+  } else if (editing) {
+    status.textContent = "Edit the values, then apply the changes before saving.";
+  } else {
+    status.textContent = "Define a zone, then apply it.";
+  }
+  cancel.hidden = !editing && !appState.zonePreview;
+  cancel.textContent = editing ? "Cancel edit" : "Discard preview";
+  apply.textContent = editing ? "Apply changes" : "Apply zone";
+  save.textContent = editing ? "Save changes" : "Save zone";
+}
+
 async function loadZones() {
   const [zones, preview] = await Promise.all([
     api("/api/zones"),
@@ -2014,6 +2095,7 @@ async function loadZones() {
   appState.zones = normalizeList(zones, "zones");
   appState.zonePreview = preview || null;
   renderZones();
+  updateZoneEditorPresentation();
 }
 
 function setupResourceForms() {
@@ -2078,15 +2160,19 @@ function setupResourceForms() {
   $("#object-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.currentTarget;
-    const value = (axis) => readNumber($(`[data-object-input="${axis}"]`).value, NaN);
+    const input = (axis) => $(`[data-object-input="${axis}"]`, form);
+    const value = (axis) => input(axis).valueAsNumber;
+    const orientationAxes = ["roll", "pitch", "yaw"];
+    const rotationEdited = orientationAxes.some((axis) => input(axis).dataset.dirty);
+    const quaternion = rotationEdited || !appState.robot.object?.quaternion
+      ? eulerDegreesToQuaternion(...orientationAxes.map(value))
+      : appState.robot.object.quaternion;
     withBusy($("button[type='submit']", form), async () => {
       await api("/api/object/pose", {
         method: "POST",
         body: {
           position: [value("x"), value("y"), value("z")],
-          quaternion: eulerDegreesToQuaternion(
-            value("roll"), value("pitch"), value("yaw"),
-          ),
+          quaternion,
         },
       });
       clearObjectDraft();
@@ -2107,6 +2193,7 @@ function setupResourceForms() {
   const zoneForm = $("#zone-form");
   const zoneApply = $("#zone-apply");
   const zoneSave = $("#zone-save");
+  const zoneCancel = $("#zone-cancel");
   const zonePayload = () => {
     const data = new FormData(zoneForm);
     const shape = data.get("shape");
@@ -2129,6 +2216,7 @@ function setupResourceForms() {
   const zoneSignature = () => JSON.stringify(zonePayload());
   const markZoneDraftDirty = () => {
     zoneSave.disabled = !appState.zonePreview || zoneSignature() !== appState.zoneAppliedSignature;
+    updateZoneEditorPresentation();
   };
   const updateZoneDimensionFields = () => {
     const shape = $("#zone-shape").value;
@@ -2151,9 +2239,27 @@ function setupResourceForms() {
       const body = zonePayload();
       appState.zonePreview = await api("/api/zones/preview", { method: "POST", body });
       appState.zoneAppliedSignature = JSON.stringify(body);
-      zoneSave.disabled = false;
+      markZoneDraftDirty();
       renderZones();
       toast("Zone applied for preview");
+    }).catch(() => {});
+  });
+
+  zoneCancel.addEventListener("click", (event) => {
+    withBusy(event.currentTarget, async () => {
+      if (appState.zonePreview) {
+        await api("/api/zones/preview", { method: "DELETE" });
+      }
+      zoneForm.reset();
+      updateZoneDimensionFields();
+      appState.zonePreview = null;
+      appState.zoneAppliedSignature = "";
+      appState.editingZoneId = null;
+      appState.editingZoneEnabled = false;
+      zoneSave.disabled = true;
+      renderZones();
+      updateZoneEditorPresentation();
+      toast("Zone editor cleared");
     }).catch(() => {});
   });
 
@@ -2164,18 +2270,24 @@ function setupResourceForms() {
       return;
     }
     withBusy(zoneSave, async () => {
-      await api("/api/zones", {
-        method: "POST",
-        body: appState.zonePreview,
+      const editingId = appState.editingZoneId;
+      await api(editingId ? `/api/zones/${encodeURIComponent(editingId)}` : "/api/zones", {
+        method: editingId ? "PUT" : "POST",
+        body: {
+          ...zonePayload(),
+          enabled: editingId ? appState.editingZoneEnabled : false,
+        },
       });
       await api("/api/zones/preview", { method: "DELETE" });
       zoneForm.reset();
       updateZoneDimensionFields();
       appState.zonePreview = null;
       appState.zoneAppliedSignature = "";
+      appState.editingZoneId = null;
+      appState.editingZoneEnabled = false;
       zoneSave.disabled = true;
       await loadZones();
-      toast("Zone saved");
+      toast(editingId ? "Zone updated" : "Zone saved as inactive");
     }).catch(() => {});
   });
 }
@@ -2280,38 +2392,65 @@ function setupResourceEvents() {
   $("#zones-list").addEventListener("change", (event) => {
     const toggle = event.target.closest("[data-zone-toggle]");
     if (!toggle) return;
+    if (String(appState.editingZoneId) === String(toggle.dataset.zoneToggle)) {
+      appState.editingZoneEnabled = toggle.checked;
+    }
     toggle.disabled = true;
     api(`/api/zones/${encodeURIComponent(toggle.dataset.zoneToggle)}`, { method: "PATCH", body: { enabled: toggle.checked } })
-      .then(() => toast(toggle.checked ? "Zone enabled" : "Zone disabled"))
+      .then(async () => {
+        await loadZones();
+        toast(toggle.checked ? "Zone activated" : "Zone deactivated");
+      })
       .catch((error) => { toggle.checked = !toggle.checked; toast(error.message || "Unable to update zone", "error"); })
       .finally(() => { toggle.disabled = false; });
   });
   $("#zones-list").addEventListener("click", (event) => {
-    const savePreview = event.target.closest("[data-zone-save-preview]");
-    const clearPreview = event.target.closest("[data-zone-clear-preview]");
-    if (savePreview) withBusy(savePreview, async () => {
-      if (!appState.zonePreview) return;
-      await api("/api/zones", { method: "POST", body: appState.zonePreview });
-      await api("/api/zones/preview", { method: "DELETE" });
+    const edit = event.target.closest("[data-zone-edit]");
+    if (edit) withBusy(edit, async () => {
+      const zone = appState.zones.find((item) => String(item.id) === String(edit.dataset.zoneEdit));
+      if (!zone) return;
+      if (appState.zonePreview) {
+        await api("/api/zones/preview", { method: "DELETE" });
+      }
+      const center = vectorFrom(zone, "center");
+      const size = vectorFrom(zone, "size");
+      const form = $("#zone-form");
+      form.elements.name.value = zone.name || "";
+      form.elements.shape.value = zone.shape || "box";
+      form.elements.center_x.value = center.x;
+      form.elements.center_y.value = center.y;
+      form.elements.center_z.value = center.z;
+      form.elements.size_x.value = size.x ?? 0.1;
+      form.elements.size_y.value = size.y ?? 0.1;
+      form.elements.size_z.value = size.z ?? 0.1;
+      form.elements.cylinder_radius.value = zone.shape === "cylinder" ? zone.radius : 0.1;
+      form.elements.cylinder_height.value = zone.shape === "cylinder" ? zone.height : 0.2;
+      form.elements.sphere_radius.value = zone.shape === "sphere" ? zone.radius : 0.1;
+      form.elements.shape.dispatchEvent(new Event("change", { bubbles: true }));
+      appState.editingZoneId = String(zone.id);
+      appState.editingZoneEnabled = zone.enabled !== false;
       appState.zonePreview = null;
       appState.zoneAppliedSignature = "";
-      const saveButton = $("#zone-save");
-      if (saveButton) saveButton.disabled = true;
-      await loadZones();
-      toast("Zone saved");
-    }).catch(() => {});
-    if (clearPreview) withBusy(clearPreview, async () => {
-      await api("/api/zones/preview", { method: "DELETE" });
-      appState.zonePreview = null;
-      appState.zoneAppliedSignature = "";
-      const saveButton = $("#zone-save");
-      if (saveButton) saveButton.disabled = true;
+      $("#zone-save").disabled = true;
       renderZones();
-      toast("Zone preview discarded");
+      updateZoneEditorPresentation();
+      form.scrollIntoView({ behavior: "smooth", block: "start" });
     }).catch(() => {});
     const remove = event.target.closest("[data-zone-delete]");
     if (remove) withBusy(remove, async () => {
       if (!window.confirm("Delete this restricted zone?")) return;
+      if (String(appState.editingZoneId) === String(remove.dataset.zoneDelete)) {
+        if (appState.zonePreview) {
+          await api("/api/zones/preview", { method: "DELETE" });
+        }
+        appState.editingZoneId = null;
+        appState.editingZoneEnabled = false;
+        appState.zonePreview = null;
+        appState.zoneAppliedSignature = "";
+        $("#zone-form").reset();
+        $("#zone-shape").dispatchEvent(new Event("change", { bubbles: true }));
+        $("#zone-save").disabled = true;
+      }
       await api(`/api/zones/${encodeURIComponent(remove.dataset.zoneDelete)}`, { method: "DELETE" });
       await loadZones();
       toast("Zone deleted");

@@ -14,6 +14,7 @@ from typing import Any, Iterable
 
 KINDS = ("actions", "sequences", "zones")
 HOME_ACTION_ID = "__home__"
+PREVIEW_ZONE_ID = "__preview__"
 
 
 class RepositoryError(ValueError):
@@ -264,6 +265,7 @@ class Repository:
                 step["action_id"] for step in normalized_steps if step["type"] == "action"
             ]
         else:
+            value.pop("preview", None)
             shape = value.get("shape", "box")
             if shape not in ("box", "sphere", "cylinder"):
                 raise RepositoryError("zone shape must be box, sphere or cylinder")
@@ -327,7 +329,10 @@ class Repository:
     def create(self, kind: str, item: dict[str, Any]) -> dict[str, Any]:
         self._require_kind(kind)
         value = self._validate(kind, item)
-        value["id"] = str(item.get("id") or uuid.uuid4())
+        item_id = item.get("id")
+        if kind == "zones" and item_id == PREVIEW_ZONE_ID:
+            item_id = None
+        value["id"] = str(item_id or uuid.uuid4())
         with self._lock:
             if any(v.get("id") == value["id"] for v in self._data[kind]):
                 raise RepositoryError("id already exists")
@@ -381,7 +386,7 @@ class Repository:
     def set_preview_zone(self, item: dict[str, Any]) -> dict[str, Any]:
         """Activate one non-persistent zone while the operator edits it."""
         value = self._validate("zones", item)
-        value["id"] = "__preview__"
+        value["id"] = PREVIEW_ZONE_ID
         value["preview"] = True
         with self._lock:
             self._preview_zone = value
