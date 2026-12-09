@@ -123,6 +123,19 @@ class McRtcBackend:
         if zone is not None:
             raise MotionRejected(f"motion enters protection zone: {zone.get('name', zone.get('id'))}")
 
+    @staticmethod
+    def _zone_tcp(state: dict[str, Any]) -> list[float] | None:
+        position = state.get("tcp", {}).get("position", [])
+        if state.get("connected") and len(position) == 3 and all(math.isfinite(value) for value in position):
+            return position
+        return None
+
+    def zone_overlap_warning(self, zone: dict[str, Any]) -> str | None:
+        return self._view.zone_overlap_warning(zone, tcp_position=self._zone_tcp(self._sync_view()))
+
+    def zone_activation_guard(self):
+        return self._view.zone_activation_guard(external_tcp=self._zone_tcp(self._sync_view()), external=True)
+
     def state(self) -> dict[str, Any]:
         state = self._sync_view()
         controller_status = state.get("controller_status", "Waiting for mc_rtc")

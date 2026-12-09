@@ -147,7 +147,7 @@ class RepositoryTests(unittest.TestCase):
                 {"name": "Bad sphere", "shape": "sphere", "center": [0, 0, 0], "radius": 0},
             )
 
-    def test_preview_zone_is_active_but_not_persisted(self):
+    def test_preview_zone_is_visible_but_not_enforced_or_persisted(self):
         preview = self.repository.set_preview_zone(
             {
                 "name": "Draft fixture",
@@ -158,13 +158,13 @@ class RepositoryTests(unittest.TestCase):
         )
         self.assertEqual(preview["id"], "__preview__")
         self.assertEqual(self.repository.get_preview_zone()["name"], "Draft fixture")
-        self.assertEqual(
-            self.repository.first_path_violation([[0.4, 0.0, 0.2]])["id"],
-            "__preview__",
-        )
+        self.assertFalse(preview["enabled"])
+        self.assertEqual(self.repository.display_zones(), [preview])
+        self.assertIsNone(self.repository.first_path_violation([[0.4, 0.0, 0.2]]))
         self.assertEqual(self.repository.list("zones"), [])
         self.repository.clear_preview_zone()
         self.assertIsNone(self.repository.get_preview_zone())
+        self.assertEqual(self.repository.display_zones(), [])
         self.assertIsNone(self.repository.first_path_violation([[0.4, 0.0, 0.2]]))
 
     def test_concurrent_creates_do_not_lose_data(self):

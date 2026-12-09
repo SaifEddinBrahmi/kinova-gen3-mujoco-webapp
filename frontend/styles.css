@@ -523,6 +523,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   background: var(--surface);
   font-size: 12px;
 }
+#zone-editor-warning { margin-top: 4px; color: var(--warning); font-weight: 700; }
 
 fieldset { min-width: 0; margin: 0; }
 .action-picker, .coordinate-group { border: 0; padding: 0; }

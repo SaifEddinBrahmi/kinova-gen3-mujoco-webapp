@@ -2074,12 +2074,17 @@ function updateZoneEditorPresentation() {
     status.textContent = "Apply the current values to update the preview before saving.";
   } else if (appState.zonePreview) {
     status.textContent = editing
-      ? "Changes applied for preview. Save to update the zone."
-      : "Preview applied. Save to add the zone; it will start inactive.";
+      ? "Preview only; the saved zone is unchanged. Save to update it."
+      : "Preview only; motion is not restricted. Save as inactive, then activate when ready.";
   } else if (editing) {
     status.textContent = "Edit the values, then apply the changes before saving.";
   } else {
     status.textContent = "Define a zone, then apply it.";
+  }
+  const warning = $("#zone-editor-warning");
+  if (warning) {
+    warning.textContent = appState.zonePreview?.warning || "";
+    warning.hidden = !warning.textContent;
   }
   cancel.hidden = !editing && !appState.zonePreview;
   cancel.textContent = editing ? "Cancel edit" : "Discard preview";
@@ -2288,7 +2293,7 @@ function setupResourceForms() {
       zoneSave.disabled = true;
       await loadZones();
       toast(editingId ? "Zone updated" : "Zone saved as inactive");
-    }).catch(() => {});
+    }).catch(() => {}).finally(markZoneDraftDirty);
   });
 }
 
@@ -2392,14 +2397,15 @@ function setupResourceEvents() {
   $("#zones-list").addEventListener("change", (event) => {
     const toggle = event.target.closest("[data-zone-toggle]");
     if (!toggle) return;
-    if (String(appState.editingZoneId) === String(toggle.dataset.zoneToggle)) {
-      appState.editingZoneEnabled = toggle.checked;
-    }
+    const enabled = toggle.checked;
     toggle.disabled = true;
-    api(`/api/zones/${encodeURIComponent(toggle.dataset.zoneToggle)}`, { method: "PATCH", body: { enabled: toggle.checked } })
-      .then(async () => {
+    api(`/api/zones/${encodeURIComponent(toggle.dataset.zoneToggle)}`, { method: "PATCH", body: { enabled } })
+      .then(async (zone) => {
+        if (String(appState.editingZoneId) === String(toggle.dataset.zoneToggle)) {
+          appState.editingZoneEnabled = zone.enabled;
+        }
         await loadZones();
-        toast(toggle.checked ? "Zone activated" : "Zone deactivated");
+        toast(enabled ? (zone.warning || "Zone activated") : "Zone deactivated");
       })
       .catch((error) => { toggle.checked = !toggle.checked; toast(error.message || "Unable to update zone", "error"); })
       .finally(() => { toggle.disabled = false; });
