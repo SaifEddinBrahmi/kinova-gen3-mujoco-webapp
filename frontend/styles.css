@@ -524,6 +524,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   font-size: 12px;
 }
 #zone-editor-warning { margin-top: 4px; color: var(--warning); font-weight: 700; }
+#zone-motion-speed { font-variant-numeric: tabular-nums; font-size: 0.8rem; color: var(--muted); }
 
 fieldset { min-width: 0; margin: 0; }
 .action-picker, .coordinate-group { border: 0; padding: 0; }
@@ -586,6 +587,7 @@ fieldset { min-width: 0; margin: 0; }
 .empty-state { padding: 28px 10px; color: var(--muted); text-align: center; font-size: 13px; }
 .toggle-label { gap: 7px; font-size: 12px; font-weight: 700; }
 .toggle-label input { width: 17px; height: 17px; accent-color: var(--accent); }
+.coordinate-group .zone-envelope-toggle { display: flex; gap: 7px; }
 .zone-toggle {
   min-height: 32px;
   display: inline-flex;

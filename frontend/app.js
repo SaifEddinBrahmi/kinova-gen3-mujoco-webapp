@@ -22,7 +22,7 @@ const appState = {
   editingAction: null,
   actionEditBaseline: null,
   editingSequenceId: null,
-  frameTimer: null,
+  refreshFrame: null,
   stateTimer: null,
   lastSequenceNotice: null,
   actionQuery: "",
@@ -192,7 +192,7 @@ function updateMotionStatus() {
   if (sequence.running) {
     title = sequence.name || "Sequence running";
     const progress = sequence.total_steps
-      ? `Step ${Math.max(1, Number(sequence.current_step || 1))} of ${sequence.total_steps}`
+      ? `Step ${Math.max(1, Number(sequence.current_step || 1))}/${sequence.total_steps}${sequence.step_label ? " · " + sequence.step_label : ""}`
       : "Sequence in progress";
     detail = controllerStatus && !/^(READY|DISCONNECTED)$/i.test(controllerStatus)
       ? `${progress} · ${humanizeStatus(controllerStatus)}`
@@ -208,6 +208,21 @@ function updateMotionStatus() {
   } else if (sequence.status === "cancelled") {
     title = "Sequence cancelled";
     detail = "Robot is holding its current target";
+  } else if (appState.robot.error) {
+    const message = String(appState.robot.error);
+    title = message.startsWith("path intersects protection zone: ") ? "Blocked by zone" : "Motion rejected";
+    detail = message.replace(/^path intersects protection zone: /, "");
+    appearance = "failed";
+  } else if (appState.robot.stopped) {
+    title = "Stopped";
+    detail = "Robot is holding its current position";
+  } else if (appState.robot.motion_active) {
+    title = "Moving";
+    detail = appState.robot.motion_label || "Moving to target";
+    appearance = "running";
+  } else if (appState.robot.motion_label) {
+    title = "Target reached";
+    detail = appState.robot.motion_label;
   } else if (controllerStatus && !/^(READY|DISCONNECTED|WAITING)/i.test(controllerStatus)) {
     title = humanizeStatus(controllerStatus);
     detail = "mc_rtc controller active";
@@ -216,8 +231,8 @@ function updateMotionStatus() {
 
   statusbar.className = `motion-statusbar ${appearance}`;
   dot.className = `status-dot ${appearance === "failed" ? "error" : "running"}`;
-  $("#motion-state").textContent = title;
-  $("#motion-detail").textContent = detail;
+  if ($("#motion-state").textContent !== title) $("#motion-state").textContent = title;
+  if ($("#motion-detail").textContent !== detail) $("#motion-detail").textContent = detail;
   cancel.hidden = !sequence.running;
 }
 
@@ -272,17 +287,13 @@ function renderRobotState() {
   appState.mode = appState.robot.mode === "s1" ? "s1" : "s2";
   applyMode();
   const mcRtcMode = appState.robot.backend === "mc_rtc";
+  syncZoneEnvelopeControls();
   const backendBadge = $("#backend-badge");
   if (backendBadge) backendBadge.textContent = mcRtcMode ? "mc_rtc QP" : "Kinematic";
-  const cameraError = $("#camera-error");
   const liveFrame = $("#live-frame");
   const mcRtcView = $("#mc-rtc-view");
   if (mcRtcView) mcRtcView.hidden = true;
   if (liveFrame) liveFrame.hidden = false;
-  if (cameraError) {
-    cameraError.textContent = "Workspace render unavailable";
-    cameraError.hidden = true;
-  }
   const sequence = appState.robot.sequence || {};
   const rawState = sequence.running
     ? "SEQUENCE RUNNING"
@@ -340,6 +351,7 @@ function renderRobotState() {
   if ($("#action-form").hidden) {
     gripperSlider.value = String(readNumber(appState.robot.gripper_target ?? gripper, 0));
   }
+  updateGripperPercent();
   const object = appState.robot.object || {};
   const objectToggle = $("#object-toggle");
   objectToggle.textContent = object.enabled === true ? "Deactivate object" : "Activate object";
@@ -370,9 +382,14 @@ function renderRobotState() {
   }
 }
 
+let stateRequest = 0, latestState = 0;
 async function refreshState({ silent = true } = {}) {
+  const request = ++stateRequest;
   try {
-    appState.robot = (await api("/api/state")) || {};
+    const state = (await api("/api/state")) || {};
+    if (request < latestState) return;
+    latestState = request;
+    appState.robot = state;
     const sequence = appState.robot.sequence || {};
     const sequenceSignature = JSON.stringify([
       sequence.id, sequence.status, sequence.running, sequence.current_step, sequence.total_steps,
@@ -391,6 +408,8 @@ async function refreshState({ silent = true } = {}) {
       renderSequences();
     }
   } catch (error) {
+    if (request < latestState) return;
+    latestState = request;
     $("#simulation-state").textContent = "Disconnected";
     $("#state-dot").className = "status-dot error";
     if (!silent) toast(error.message || "Unable to load robot state", "error");
@@ -656,15 +675,34 @@ function setCameraView(view) {
   if (overlayToggle) overlayToggle.checked = view === "rgb" && appState.charucoOverlay;
   const summary = $("#rgb-charuco-summary");
   if (summary && view !== "rgb") summary.textContent = "Calibration markers are hidden.";
-  image.src = `${cameraEndpoint()}?t=${Date.now()}`;
+  appState.refreshFrame?.();
+}
+
+function workspaceFramePeriod() {
+  if (document.hidden) return 1000;
+  if (appState.cameraView !== "workspace") return 120;
+  return appState.robot.motion_active || appState.robot.sequence?.running ||
+    (appState.robot.backend === "mc_rtc" && appState.robot.connected) ? 55 : 250;
 }
 
 function setupCamera() {
   const image = $("#live-frame");
   const frame = $("#camera-frame");
   const error = $("#camera-error");
+  let pending = false, timer, started, dirty = false;
   const refresh = () => {
+    window.clearTimeout(timer);
+    if (pending) { dirty = true; return; }
+    dirty = false;
+    pending = true;
+    started = performance.now();
     image.src = `${cameraEndpoint()}?t=${Date.now()}`;
+  };
+  appState.refreshFrame = refresh;
+  const finished = (failed) => {
+    pending = false;
+    const period = failed ? 500 : workspaceFramePeriod();
+    timer = window.setTimeout(refresh, dirty ? 0 : Math.max(0, period - (performance.now() - started)));
   };
   $("#base-axes-toggle").addEventListener("change", (event) => {
     appState.baseAxesEnabled = event.target.checked;
@@ -673,12 +711,14 @@ function setupCamera() {
   });
   image.addEventListener("load", () => {
     error.hidden = true;
+    finished(false);
   });
   image.addEventListener("error", () => {
     error.textContent = appState.cameraView === "workspace"
       ? "Workspace render unavailable"
       : "Virtual sensor output unavailable";
     error.hidden = false;
+    finished(true);
   });
   $$("[data-camera-view]").forEach((button) => {
     button.addEventListener("click", () => setCameraView(button.dataset.cameraView));
@@ -694,12 +734,11 @@ function setupCamera() {
       $("#live-frame").alt = appState.charucoOverlay
         ? "D435 RGB image with ChArUco marker and corner detections"
         : details.alt;
-      $("#live-frame").src = `${cameraEndpoint()}?t=${Date.now()}`;
+      refresh();
     }
   });
   const requestedView = new URLSearchParams(window.location.search).get("view");
   setCameraView(cameraViews[requestedView] ? requestedView : appState.cameraView);
-  appState.frameTimer = window.setInterval(refresh, 250);
 
   const zoom = async (delta = 0, reset = false, button = null) => {
     await withBusy(button, () => api("/api/camera/zoom", {
@@ -1361,15 +1400,36 @@ function quaternionToEulerDegrees(quaternion = [1, 0, 0, 0]) {
   return [roll, pitch, yaw].map((value) => value * 180 / Math.PI);
 }
 
-function syncMotionSpeed({ force = false } = {}) {
+function syncMotionSpeed({ force = false, draft = false } = {}) {
   const slider = $("#speed-slider");
-  const scale = appState.robot.speed_scale;
+  const { speed_scale: scale, full_scale_speed_estimate_mps: fullSpeed, tcp_speed_mps: measured,
+    envelope_limit_mps: limit } = appState.robot;
   const available = appState.robot.backend !== "mc_rtc" && Number.isFinite(scale);
   slider.disabled = !available || motionIsRunning() || slider.dataset.pending === "true";
-  if (!force && (slider.dataset.pending === "true" || slider.matches(":active"))) return;
-  const percent = available ? Math.round(scale * 100) : null;
-  if (available) slider.value = String(percent);
+  const moving = available && Number.isFinite(measured) && measured >= 0.0005;
+  const workspaceReadout = $("#zone-motion-speed");
+  workspaceReadout.hidden = !moving;
+  workspaceReadout.textContent = moving
+    ? `Measured speed: ${formatNumber(measured * 100, 1)} cm/s`
+      + (Number.isFinite(limit) ? ` · Envelope limit: ${formatNumber(limit * 100, 1)} cm/s` : "")
+    : "";
+  const useDraft = draft || (!force && (slider.dataset.adjusting === "true" || slider.matches(":active")));
+  const percent = available ? (useDraft ? Number(slider.value) : Math.round(scale * 100)) : null;
+  if (available && !useDraft) slider.value = String(percent);
   $("#speed-value").textContent = available ? `${percent}%` : "—";
+  const editorReadout = $("#action-tcp-speed");
+  editorReadout.hidden = appState.robot.backend === "mc_rtc";
+  editorReadout.textContent = available && Number.isFinite(fullSpeed)
+    ? `Estimated maximum: ${formatNumber(fullSpeed * percent, 1)} cm/s`
+    : "Estimated maximum: —";
+}
+
+function updateGripperPercent() {
+  const input = $("#gripper-input");
+  const value = input.valueAsNumber;
+  const percent = Math.round(value * 100);
+  $("#gripper-percent").textContent = Number.isFinite(value) && value >= 0 && value <= 1
+    ? `Closure ${percent}% · Opening ${100-percent}%` : "Closure — · Opening —";
 }
 
 function setupActionDraftControls() {
@@ -1390,7 +1450,9 @@ function setupActionDraftControls() {
   $$("[data-gripper]").forEach((button) => button.addEventListener("click", () => {
     $("#gripper-input").value = Number(button.dataset.gripper).toFixed(2);
     $("#gripper-slider").value = button.dataset.gripper;
+    updateGripperPercent();
   }));
+  $("#gripper-input").addEventListener("input", updateGripperPercent);
   $("#gripper-input").addEventListener("change", (event) => {
     if (event.target.value !== "" && event.target.validity.valid) {
       $("#gripper-slider").value = event.target.value;
@@ -1398,6 +1460,7 @@ function setupActionDraftControls() {
   });
   $("#gripper-slider").addEventListener("input", (event) => {
     $("#gripper-input").value = Number(event.target.value).toFixed(2);
+    updateGripperPercent();
   });
   $("#gripper-input").addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
@@ -1405,21 +1468,42 @@ function setupActionDraftControls() {
       event.target.blur();
     }
   });
-  $("#speed-slider").addEventListener("input", (event) => { $("#speed-value").textContent = `${event.target.value}%`; });
-  $("#speed-slider").addEventListener("change", async (event) => {
-    const slider = event.currentTarget;
-    const scale = Number(slider.value) / 100;
+  const speedSlider = $("#speed-slider");
+  let speedTimer, speedSending = false, queuedSpeed = null;
+  const flushSpeed = async () => {
+    window.clearTimeout(speedTimer);
+    speedTimer = null;
+    if (speedSending || queuedSpeed === null) return;
+    speedSending = true;
+    const scale = queuedSpeed;
+    queuedSpeed = null;
     try {
-      await withBusy(slider, async () => {
-        const state = await api("/api/speed", { method: "POST", body: { scale } });
-        appState.robot.speed_scale = state.speed_scale;
-      });
-    } catch (_) {
+      const state = await api("/api/speed", { method: "POST", body: { scale } });
+      appState.robot.speed_scale = state.speed_scale;
+      appState.robot.full_scale_speed_estimate_mps = state.full_scale_speed_estimate_mps;
+    } catch (error) {
+      toast(error.message, "error");
       await refreshState();
     } finally {
-      syncMotionSpeed({ force: true });
+      speedSending = false;
+      if (queuedSpeed !== null) speedTimer = window.setTimeout(flushSpeed, 60);
+      else {
+        delete speedSlider.dataset.adjusting;
+        syncMotionSpeed({ force: true });
+      }
     }
-  });
+  };
+  const queueSpeed = (event) => {
+    speedSlider.dataset.adjusting = "true";
+    queuedSpeed = Number(speedSlider.value) / 100;
+    syncMotionSpeed({ draft: true });
+    if (event.type === "change") { window.clearTimeout(speedTimer); flushSpeed(); }
+    else if (!speedSending && !speedTimer) speedTimer = window.setTimeout(() => {
+      speedTimer = null; flushSpeed();
+    }, 60);
+  };
+  speedSlider.addEventListener("input", queueSpeed);
+  speedSlider.addEventListener("change", queueSpeed);
 
   let holdDelay;
   let holdTimer;
@@ -1577,17 +1661,17 @@ async function testActionMotion() {
   if (action.type === "joint") {
     await api("/api/targets/joints", {
       method: "POST",
-      body: { joints: action.joints },
+      body: { joints: action.joints, name: action.name },
     });
   } else if (action.type === "cartesian") {
     await api("/api/targets/cartesian", {
       method: "POST",
-      body: { position: action.position, quaternion: action.quaternion },
+      body: { position: action.position, quaternion: action.quaternion, name: action.name },
     });
   } else {
     await api("/api/gripper", {
       method: "POST",
-      body: { target: action.gripper },
+      body: { target: action.gripper, name: action.name },
     });
   }
   await refreshState();
@@ -1706,6 +1790,7 @@ function editAction(actionId) {
     const target = readNumber(action.gripper, 0);
     $("#gripper-input").value = formatNumber(target, 2);
     $("#gripper-slider").value = String(target);
+    updateGripperPercent();
   }
   appState.actionEditBaseline = new Map(
     $$('input[type="number"]', form).map((input) => [input, input.valueAsNumber]),
@@ -2043,6 +2128,9 @@ function renderZones() {
       const size = vectorFrom(zone, "size");
       dimensions = `Size ${formatNumber(size.x, 3)} × ${formatNumber(size.y, 3)} × ${formatNumber(size.z, 3)} m`;
     }
+    if (zone.envelope && appState.robot.backend !== "mc_rtc") {
+      dimensions += ` · Slowdown: ${formatNumber(zone.envelope.thickness_m * 100, 1)} cm · ${formatNumber(zone.envelope.speed_mps * 100, 1)} cm/s`;
+    }
     const enabled = zone.enabled !== false;
     const actions = `<label class="zone-toggle${enabled ? " active" : ""}">
         <input type="checkbox" data-zone-toggle="${escapeHtml(zone.id)}" ${enabled ? "checked" : ""}>
@@ -2062,6 +2150,14 @@ function renderZones() {
   }).join("");
 }
 
+function syncZoneEnvelopeControls() {
+  const supported = appState.robot.backend !== "mc_rtc";
+  const showOptions = supported && $("#zone-envelope-toggle").checked;
+  $("#zone-envelope").hidden = !supported;
+  $("#zone-envelope-options").hidden = !showOptions;
+  $$("#zone-envelope-options input").forEach((input) => { input.disabled = !showOptions; });
+}
+
 function updateZoneEditorPresentation() {
   const status = $("#zone-editor-status");
   const cancel = $("#zone-cancel");
@@ -2071,15 +2167,15 @@ function updateZoneEditorPresentation() {
 
   const editing = appState.editingZoneId !== null;
   if (appState.zonePreview && save.disabled) {
-    status.textContent = "Apply the current values to update the preview before saving.";
+    status.textContent = "Preview the current values again before saving.";
   } else if (appState.zonePreview) {
     status.textContent = editing
       ? "Preview only; the saved zone is unchanged. Save to update it."
       : "Preview only; motion is not restricted. Save as inactive, then activate when ready.";
   } else if (editing) {
-    status.textContent = "Edit the values, then apply the changes before saving.";
+    status.textContent = "Edit the values, then preview the changes before saving.";
   } else {
-    status.textContent = "Define a zone, then apply it.";
+    status.textContent = "Define a zone, then preview it.";
   }
   const warning = $("#zone-editor-warning");
   if (warning) {
@@ -2088,7 +2184,7 @@ function updateZoneEditorPresentation() {
   }
   cancel.hidden = !editing && !appState.zonePreview;
   cancel.textContent = editing ? "Cancel edit" : "Discard preview";
-  apply.textContent = editing ? "Apply changes" : "Apply zone";
+  apply.textContent = editing ? "Preview changes" : "Preview zone";
   save.textContent = editing ? "Save changes" : "Save zone";
 }
 
@@ -2208,6 +2304,12 @@ function setupResourceForms() {
       center: { x: readNumber(data.get("center_x")), y: readNumber(data.get("center_y")), z: readNumber(data.get("center_z")) },
       enabled: true,
     };
+    if (appState.robot.backend !== "mc_rtc") {
+      body.envelope = data.has("envelope_on") ? {
+        thickness_m: Number(data.get("envelope_thickness")) / 100,
+        speed_mps: Number(data.get("envelope_speed")) / 100,
+      } : null;
+    }
     if (shape === "box") {
       body.size = { x: readNumber(data.get("size_x")), y: readNumber(data.get("size_y")), z: readNumber(data.get("size_z")) };
     } else if (shape === "cylinder") {
@@ -2230,8 +2332,13 @@ function setupResourceForms() {
       group.hidden = !active;
       $$('input', group).forEach((input) => { input.disabled = !active; });
     });
+    syncZoneEnvelopeControls();
   };
   $("#zone-shape").addEventListener("change", () => {
+    updateZoneDimensionFields();
+    markZoneDraftDirty();
+  });
+  $("#zone-envelope-toggle").addEventListener("change", () => {
     updateZoneDimensionFields();
     markZoneDraftDirty();
   });
@@ -2246,7 +2353,7 @@ function setupResourceForms() {
       appState.zoneAppliedSignature = JSON.stringify(body);
       markZoneDraftDirty();
       renderZones();
-      toast("Zone applied for preview");
+      toast("Preview updated");
     }).catch(() => {});
   });
 
@@ -2271,7 +2378,7 @@ function setupResourceForms() {
   zoneForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!appState.zonePreview || zoneSignature() !== appState.zoneAppliedSignature) {
-      toast("Apply the zone before saving it", "error");
+      toast("Preview the zone before saving it", "error");
       return;
     }
     withBusy(zoneSave, async () => {
@@ -2306,6 +2413,7 @@ function setupResourceEvents() {
     if (execute) withBusy(execute, async () => {
       const id = execute.dataset.actionExecute;
       await api(id === "__home__" ? "/api/home" : `/api/actions/${encodeURIComponent(id)}/execute`, { method: "POST" });
+      await refreshState();
       toast("Action started");
     }).catch(() => {});
     if (menu) {
@@ -2432,6 +2540,9 @@ function setupResourceEvents() {
       form.elements.cylinder_radius.value = zone.shape === "cylinder" ? zone.radius : 0.1;
       form.elements.cylinder_height.value = zone.shape === "cylinder" ? zone.height : 0.2;
       form.elements.sphere_radius.value = zone.shape === "sphere" ? zone.radius : 0.1;
+      form.elements.envelope_on.checked = Boolean(zone.envelope);
+      form.elements.envelope_thickness.value = zone.envelope ? formatNumber(zone.envelope.thickness_m * 100, 1) : 10;
+      form.elements.envelope_speed.value = zone.envelope ? formatNumber(zone.envelope.speed_mps * 100, 1) : 5;
       form.elements.shape.dispatchEvent(new Event("change", { bubbles: true }));
       appState.editingZoneId = String(zone.id);
       appState.editingZoneEnabled = zone.enabled !== false;
@@ -2513,10 +2624,12 @@ async function initialize() {
     loadSequences().catch((error) => { renderSequences(); toast(`Sequences: ${error.message}`, "error"); }),
     loadZones().catch((error) => { renderZones(); toast(`Zones: ${error.message}`, "error"); }),
   ]);
-  appState.stateTimer = window.setInterval(() => {
-    refreshState();
-    refreshPerception();
-  }, 1000);
+  const pollState = async () => {
+    await refreshState();
+    appState.stateTimer = window.setTimeout(pollState, document.hidden ? 1000 : 150);
+  };
+  appState.stateTimer = window.setTimeout(pollState, 150);
+  window.setInterval(() => { if (!document.hidden && appState.mode === "s2") refreshPerception(); }, 1000);
 }
 
 document.addEventListener("DOMContentLoaded", initialize);
