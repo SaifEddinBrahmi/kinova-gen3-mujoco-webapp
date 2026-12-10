@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import mujoco
 import numpy as np
 
-from simulation.kinova_webapp.app.repository import Repository
+from simulation.kinova_webapp.app.repository import Repository, segment_intersects_zone, zone_envelope
 from simulation.kinova_webapp.app.server import ApiHandler
 from simulation.kinova_webapp.app.simulator import (
     DEFAULT_PERCEPTION_CONFIG,
@@ -182,6 +182,48 @@ class SimulatorTests(unittest.TestCase):
                 self.repository.create("zones", zone, validate_candidate=validate)
         self.assertEqual(self.repository.list("zones"), [])
 
+    def test_tcp_slows_before_entering_envelopes_and_uses_lowest_limit(self):
+        simulator = self.simulator
+        middle, goal = HOME.copy(), HOME.copy()
+        middle[0] += 0.4
+        goal[0] += 0.8
+        with simulator._lock:
+            center = simulator._tcp_pose_for_joints_locked(middle)[0] + [0, 0, 0.065]
+        draft = {"name": "Slow shell", "shape": "sphere", "center": center.tolist(), "radius": 0.02}
+        zones = []
+        periods = []
+        try:
+            for speed in (0.05, 0.03):
+                zones.append(self.repository.create(
+                    "zones", {**draft, "envelope": {"thickness_m": 0.10, "speed_mps": speed}},
+                ))
+            outer = zone_envelope(zones[0])
+            state = simulator.set_joint_targets(goal)
+            for _ in range(600):
+                previous = state["tcp"]["position"]
+                with simulator._lock:
+                    simulator._step_kinematic_servo(0.02)
+                state = simulator.state()
+                limit = state["envelope_limit_mps"]
+                periods.append((limit, state["tcp_speed_mps"]))
+                if segment_intersects_zone(previous, state["tcp"]["position"], outer):
+                    self.assertEqual(limit, 0.03)
+                    self.assertLessEqual(state["tcp_speed_mps"], 0.0300001)
+                if np.allclose(state["joints"], goal, atol=1e-8, rtol=0.0):
+                    break
+            else:
+                self.fail("the slowed movement did not finish")
+            first = next(i for i, (limit, _) in enumerate(periods) if limit is not None)
+            last = max(i for i, (limit, _) in enumerate(periods) if limit is not None)
+            self.assertGreater(max(speed for _, speed in periods[:first]), 0.05)
+            # Entry is preceded by braking, not a jump from cruise speed
+            # to 3 cm/s on the first frame that touches the shell.
+            self.assertLess(periods[first-1][1], .034)
+            self.assertGreater(max(speed for _, speed in periods[last + 1:]), 0.05)
+        finally:
+            for zone in zones:
+                self.repository.delete("zones", zone["id"])
+
     def test_joint_target_limits_and_pd_control(self):
         target = HOME.copy()
         target[0] += 0.1
@@ -189,7 +231,11 @@ class SimulatorTests(unittest.TestCase):
         np.testing.assert_allclose(state["joint_targets"], target)
         with self.simulator._lock:
             self.simulator._apply_control()
-            self.assertGreater(self.simulator.data.ctrl[self.simulator._actuators[0]], 0)
+            # At the first acceleration-limited tick the bias torque can
+            # exceed the small command. Check the motion component itself.
+            joint = self.simulator._actuators[0]
+            torque = self.simulator.data.ctrl[joint] * self.simulator.model.actuator_gear[joint, 0]
+            self.assertGreater(torque - self.simulator.data.qfrc_bias[self.simulator._dofs[0]], 0)
         invalid = HOME.copy()
         invalid[1] = 9
         with self.assertRaises(MotionRejected):
@@ -394,6 +440,10 @@ class SimulatorTests(unittest.TestCase):
     def test_speed_scale_is_bounded_and_reported(self):
         state = self.simulator.set_speed_scale(0.4)
         self.assertAlmostEqual(state["speed_scale"], 0.4)
+        estimate = state["full_scale_speed_estimate_mps"]
+        self.assertGreater(estimate, 0)
+        self.assertEqual(state["tcp_speed_mps"], 0)
+        self.assertAlmostEqual(self.simulator.set_speed_scale(0.5)["full_scale_speed_estimate_mps"], estimate)
         with self.assertRaises(MotionRejected):
             self.simulator.set_speed_scale(0.05)
         with self.assertRaises(MotionRejected):
@@ -407,13 +457,19 @@ class SimulatorTests(unittest.TestCase):
             simulator.set_speed_scale(0.1)
             state = simulator.set_joint_targets(target)
             self.assertAlmostEqual(state["joint_targets"][0] - HOME[0], np.deg2rad(-10))
-            self.assertAlmostEqual(simulator.motion_time_remaining(), np.deg2rad(10) / 0.07)
+            predicted = simulator.motion_time_remaining()
+            self.assertGreater(predicted, np.deg2rad(10) / 0.07)  # includes the two ramps
+            ticks = 0
+            while simulator._path is not None and ticks < 1000:
+                simulator._step_kinematic_servo(.01)
+                ticks += 1
+            self.assertAlmostEqual(ticks * .01, predicted, delta=.01)
             target[0] = HOME[0] + np.deg2rad(60)
             simulator.set_joint_targets(target)
             slow_time = simulator.motion_time_remaining()
             self.assertGreater(slow_time, 8)
             simulator.set_speed_scale(0.5)
-            self.assertAlmostEqual(slow_time, simulator.motion_time_remaining() * 5)
+            self.assertLess(simulator.motion_time_remaining(), slow_time / 3)
         finally:
             simulator.set_speed_scale(0.5)
 

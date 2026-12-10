@@ -10,6 +10,7 @@ from simulation.kinova_webapp.app.repository import (
     RepositoryError,
     point_in_zone,
     segment_intersects_zone,
+    zone_envelope,
 )
 
 
@@ -21,6 +22,32 @@ class RepositoryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_envelopes_expand_every_shape_without_enlarging_the_restricted_zone(self):
+        examples = [
+            ({"shape": "box", "min": [-1, -1, -1], "max": [1, 1, 1]}, [0, 0, 1.15]),
+            ({"shape": "sphere", "center": [0, 0, 0], "radius": 1}, [0, 0, 1.15]),
+            ({"shape": "cylinder", "center": [0, 0, 0], "radius": 1, "height": 2}, [1.15, 0, 1.15]),
+        ]
+        for geometry, point in examples:
+            with self.subTest(shape=geometry["shape"]):
+                settings = {"thickness_m": 0.20, "speed_mps": 0.05}
+                draft = {"name": "Example", **geometry, "envelope": settings}
+                preview = self.repository.set_preview_zone(draft)
+                self.assertEqual(self.repository.active_envelopes(), [])
+                self.assertTrue(point_in_zone(point, zone_envelope(preview)))
+                saved = self.repository.create("zones", draft)
+                self.assertFalse(point_in_zone(point, saved))
+                self.assertTrue(point_in_zone(point, self.repository.active_envelopes()[0]))
+                self.assertIsNone(self.repository.first_path_violation([point]))
+                self.repository.update("zones", saved["id"], {"envelope": None})
+                self.assertEqual(self.repository.active_envelopes(), [])
+                self.repository.delete("zones", saved["id"])
+        for speed in (0, 0.11, float("nan")):
+            with self.assertRaises(RepositoryError):
+                self.repository.create(
+                    "zones", {**draft, "envelope": {"thickness_m": 0.10, "speed_mps": speed}},
+                )
 
     def test_saving_two_zone_previews_assigns_distinct_ids(self):
         zone_ids = []

@@ -69,21 +69,32 @@ test("editing position at vertical pitch preserves the exact saved orientation a
   `);
 });
 
-test("speed displays the server's speed without interrupting an active adjustment", () => {
+test("speed shows a nonzero setting at rest and updates during an active adjustment", () => {
   runFrontend(`
     const slider = {dataset: {}, matches: () => false};
     const output = {};
     fields["#speed-slider"] = slider;
     fields["#speed-value"] = output;
-    appState.robot = {backend: "kinematic", speed_scale: .1};
+    fields["#action-tcp-speed"] = {};
+    fields["#zone-motion-speed"] = {};
+    appState.robot = {backend: "kinematic", speed_scale: .5, full_scale_speed_estimate_mps: .8, tcp_speed_mps: 0};
     syncMotionSpeed();
-    assert.equal(slider.value, "10");
-    assert.equal(output.textContent, "10%");
+    assert.equal(slider.value, "50");
+    assert.equal(output.textContent, "50%");
+    assert.equal(fields["#action-tcp-speed"].textContent, "Estimated maximum: 40.0 cm/s");
+    assert.equal(fields["#zone-motion-speed"].hidden, true);
     assert.equal(slider.disabled, false);
     slider.value = "30";
+    syncMotionSpeed({draft: true});
+    assert.equal(output.textContent, "30%");
+    assert.equal(fields["#action-tcp-speed"].textContent, "Estimated maximum: 24.0 cm/s");
     slider.matches = () => true;
+    appState.robot.tcp_speed_mps = .049;
+    appState.robot.envelope_limit_mps = .05;
     syncMotionSpeed();
     assert.equal(slider.value, "30");
+    assert.equal(fields["#action-tcp-speed"].textContent, "Estimated maximum: 24.0 cm/s");
+    assert.equal(fields["#zone-motion-speed"].textContent, "Measured speed: 4.9 cm/s · Envelope limit: 5.0 cm/s");
     appState.robot.speed_scale = .3;
     syncMotionSpeed({force: true});
     assert.equal(output.textContent, "30%");
@@ -96,4 +107,54 @@ test("object angle fields allow fractional angles from the simulator", () => {
     assert.ok(tag);
     assert.match(tag[0], /step="any"/);
   }
+});
+
+test("manual progress, persistent rejection and named sequence steps", () => {
+  runFrontend(`
+    for (const id of ["motion-statusbar", "motion-state-dot", "cancel-motion-button", "motion-state", "motion-detail"])
+      fields["#"+id] = {};
+    appState.robot = {motion_active:true, motion_label:"Pose A"};
+    updateMotionStatus(); assert.equal(fields["#motion-state"].textContent, "Moving");
+    appState.robot.motion_active = false;
+    updateMotionStatus(); assert.equal(fields["#motion-state"].textContent, "Target reached");
+    appState.robot.error = "path intersects protection zone: Left wall";
+    updateMotionStatus(); updateMotionStatus(); assert.equal(fields["#motion-detail"].textContent, "Left wall");
+    appState.robot.sequence = {running:true, total_steps:9, current_step:4, step_label:"Close gripper"};
+    updateMotionStatus(); assert.equal(fields["#motion-detail"].textContent, "Step 4/9 · Close gripper");
+    fields["#gripper-input"] = field(.7); fields["#gripper-percent"] = {};
+    updateGripperPercent(); assert.equal(fields["#gripper-percent"].textContent, "Closure 70% · Opening 30%");
+  `);
+});
+
+test("workspace prioritizes visible movement and backs off when hidden or idle", () => {
+  runFrontend(`
+    appState.robot = {motion_active:false};
+    assert.equal(workspaceFramePeriod(), 250);
+    appState.robot.motion_active = true;
+    assert.equal(workspaceFramePeriod(), 55);
+    document.hidden = true;
+    assert.equal(workspaceFramePeriod(), 1000);
+  `);
+});
+
+test("slowdown fields and help are hidden until the envelope is enabled", () => {
+  const toggle = markup.match(/<input[^>]*id="zone-envelope-toggle"[^>]*>/);
+  assert.ok(toggle);
+  assert.doesNotMatch(toggle[0], /\bchecked\b/);
+  assert.match(markup, /<div[^>]*id="zone-envelope-options"[^>]*\bhidden\b/);
+  runFrontend(`
+    const toggle = {checked: false};
+    const options = {};
+    const inputs = [{}, {}];
+    fields["#zone-envelope"] = {};
+    fields["#zone-envelope-toggle"] = toggle;
+    fields["#zone-envelope-options"] = options;
+    fields["#zone-envelope-options input"] = inputs;
+    for (const enabled of [false, true, false]) {
+      toggle.checked = enabled;
+      syncZoneEnvelopeControls();
+      assert.equal(options.hidden, !enabled);
+      assert.ok(inputs.every(input => input.disabled === !enabled));
+    }
+  `);
 });

@@ -24,7 +24,7 @@
         <strong id="simulation-state">Connecting</strong>
       </div>
       <div class="status-item tcp-status">
-        <span class="status-label">TCP</span>
+        <span class="status-label">Tool (m)</span>
         <strong id="tcp-state">X -- &nbsp; Y -- &nbsp; Z --</strong>
       </div>
       <div class="status-item gripper-status">
@@ -57,6 +57,7 @@
         <div>
           <h1 id="camera-title">Live workspace</h1>
           <p id="camera-subtitle">MuJoCo workcell view</p>
+          <output id="zone-motion-speed" aria-live="off" hidden></output>
         </div>
         <div class="camera-heading-actions">
           <button id="layout-reset-button" class="camera-tool" type="button" aria-label="Reset panel layout" title="Reset panel layout">↔</button>
@@ -94,7 +95,7 @@
         <span id="rgb-charuco-summary" class="rgb-overlay-summary">Calibration markers are hidden.</span>
       </div>
       <div class="camera-frame workspace-view" id="camera-frame" title="Drag to orbit, Shift-drag to pan, and use the wheel to zoom">
-        <img id="live-frame" src="/api/frame.jpg" alt="Live view of the Kinova robot workspace" draggable="false">
+        <img id="live-frame" alt="Live view of the Kinova robot workspace" draggable="false">
         <div id="mc-rtc-view" class="mc-rtc-view" hidden></div>
         <div id="camera-error" class="camera-error" hidden>Camera feed unavailable</div>
       </div>
@@ -196,6 +197,7 @@
                 <div><h2>End effector</h2><p id="gripper-state">Current --</p></div>
                 <label class="gripper-value"><span>Target</span><input id="gripper-input" type="number" min="0" max="1" step="0.01" value="0" aria-label="Gripper target from zero to one"></label>
                 <input id="gripper-slider" class="inline-gripper-slider" type="range" min="0" max="1" step="0.01" value="0" aria-label="Gripper target slider">
+                <output id="gripper-percent" for="gripper-input gripper-slider">Closure 0% · Opening 100%</output>
                 <div class="button-group">
                   <button class="button secondary" type="button" data-gripper="0">Open</button>
                   <button class="button secondary" type="button" data-gripper="1">Close</button>
@@ -239,10 +241,11 @@
               <p class="parameter-note">Positions are in the robot-base frame. The QP controller applies the gripper TCP offset and keeps the gripper partially open at the close command.</p>
             </section>
 
-            <label class="speed-control inline-speed-control" for="speed-slider">
-              <span><strong>Motion speed</strong><output id="speed-value">—</output></span>
+            <div class="speed-control inline-speed-control">
+              <span><label for="speed-slider"><strong>Motion speed setting</strong></label><output id="speed-value" for="speed-slider">—</output></span>
               <input id="speed-slider" type="range" min="10" max="100" step="1" value="50" data-manual-motion disabled>
-            </label>
+              <output id="action-tcp-speed" aria-live="off" title="Estimated maximum at the current robot pose. Actual speed depends on the motion and any active envelope.">Estimated maximum: —</output>
+            </div>
 
             <div class="inline-editor-actions">
               <button id="action-editor-close" class="button secondary" type="button">Cancel</button>
@@ -509,7 +512,7 @@
 
         <section class="tab-panel" id="panel-zones" role="tabpanel" aria-labelledby="tab-zones" hidden>
           <div class="section-heading">
-            <div><h2>Restricted zones</h2><p>TCP cannot enter enabled zones.</p></div>
+            <div><h2>Restricted zones</h2><p>The tool center point (TCP) cannot enter active zones.</p></div>
           </div>
           <form id="zone-form" class="editor-form zone-form">
             <label class="field span-2">Name<input name="name" type="text" maxlength="60" placeholder="Rear fixture" required></label>
@@ -541,15 +544,24 @@
               <legend>Sphere dimensions (m)</legend>
               <label>Radius<input name="sphere_radius" type="number" min="0.001" step="0.001" value="0.1"></label>
             </fieldset>
+            <fieldset id="zone-envelope" class="coordinate-group span-3">
+              <legend>Slowdown envelope</legend>
+              <label class="toggle-label zone-envelope-toggle span-3"><input id="zone-envelope-toggle" name="envelope_on" type="checkbox" aria-controls="zone-envelope-options"> Enable slowdown</label>
+              <div id="zone-envelope-options" class="coordinate-group span-3" hidden>
+                <label>Thickness (cm)<input name="envelope_thickness" type="number" min="0.1" max="200" step="0.1" value="10" required disabled></label>
+                <label>Speed limit (cm/s)<input name="envelope_speed" type="number" min="0.1" max="10" step="0.1" value="5" required disabled></label>
+                <p class="parameter-note span-3">The blue region slows the tool. The inner zone still blocks motion.</p>
+              </div>
+            </fieldset>
             <div class="zone-editor-feedback span-3" aria-live="polite">
               <div>
-                <div id="zone-editor-status">Define a zone, then apply it.</div>
+                <div id="zone-editor-status">Define a zone, then preview it.</div>
                 <div id="zone-editor-warning" hidden></div>
               </div>
             </div>
             <div class="zone-form-actions span-3">
               <button id="zone-cancel" class="button secondary" type="button" hidden>Cancel edit</button>
-              <button id="zone-apply" class="button secondary" type="button">Apply zone</button>
+              <button id="zone-apply" class="button secondary" type="button">Preview zone</button>
               <button id="zone-save" class="button primary" type="submit" disabled>Save zone</button>
             </div>
           </form>
