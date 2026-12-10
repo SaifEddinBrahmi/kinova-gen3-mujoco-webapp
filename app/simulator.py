@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from itertools import product
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -20,9 +21,11 @@ import numpy as np
 import yaml
 
 try:  # Support both `python server.py` and package-style test imports.
-    from .repository import Repository, point_in_zone, segment_intersects_zone, zone_overlaps_bounds
+    from .trajectory import TeachingPath
+    from .repository import Repository, expanded_zone, point_in_zone, segment_intersects_zone, zone_envelope, zone_overlaps_bounds
 except ImportError:
-    from repository import Repository, point_in_zone, segment_intersects_zone, zone_overlaps_bounds
+    from trajectory import TeachingPath
+    from repository import Repository, expanded_zone, point_in_zone, segment_intersects_zone, zone_envelope, zone_overlaps_bounds
 
 
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -151,8 +154,10 @@ class Simulator:
         autostart: bool = True,
         render_size: tuple[int, int] = (640, 480),
         mode: str = "s2",
+        envelopes_supported: bool = True,
     ):
         self.repository = repository
+        self._envelopes_supported = envelopes_supported
         self.model_path = Path(model_path).resolve()
         self.model = mujoco.MjModel.from_xml_path(str(self.model_path))
         self._mode = self._validate_mode(mode)
@@ -206,6 +211,7 @@ class Simulator:
             # the table in this teaching view, without exposing robot collision meshes.
             self.model.geom_group[table_geom] = 1
         self.data = mujoco.MjData(self.model)
+        self._probe = mujoco.MjData(self.model)
         self._lock = threading.RLock()
         self._shutdown = threading.Event()
         self._thread: threading.Thread | None = None
@@ -287,6 +293,14 @@ class Simulator:
         )
         self._tcp_body = self._id(mujoco.mjtObj.mjOBJ_BODY, "end_effector_link")
         self._base_body = self._id(mujoco.mjtObj.mjOBJ_BODY, "base_link")
+        # Bound the radius of rotation about any arm joint by the sum of
+        # the rigid link lengths along the chain (the Gen3 hinge origins
+        # are at their body origins).
+        self._arm_reach = 0.0
+        link = self._tcp_body
+        while link and link != self._base_body:
+            self._arm_reach += np.linalg.norm(self.model.body_pos[link])
+            link = int(self.model.body_parentid[link])
         # Restrict the overlap warning to visible geometry on the robot subtree.
         robot_bodies = {self._base_body}
         for body in range(self._base_body + 1, self.model.nbody):
@@ -335,6 +349,7 @@ class Simulator:
         self._goal = HOME.copy()
         self._speed_scale = 0.5
         self._joint_speed = np.array([0.70, 0.70, 0.80, 0.80, 1.0, 1.0, 1.2])
+        self._full_speed_joint_corners = np.asarray(list(product((-1, 1), repeat=len(self._joint_speed)))) * self._joint_speed
         self._gripper_target = 0.0
         self._gripper_reference = 0.0
         self._gripper_speed = 0.25
@@ -437,7 +452,12 @@ class Simulator:
             self._inactive_object_pose = self._object_default_qpos.copy()
         self.data.qpos[self._qpos] = HOME
         self._target = HOME.copy()
+        self._tcp_speed_mps = 0.0
+        self._envelope_limit_mps = None
         self._goal = HOME.copy()
+        self._path: TeachingPath | None = None
+        self._joint_velocity = np.zeros(7)
+        self._motion_label = ""
         self._gripper_target = 0.0
         self._gripper_reference = 0.0
         self._object_grasped = False
@@ -496,20 +516,100 @@ class Simulator:
 
     def _advance_reference(self, elapsed: float | None = None) -> np.ndarray:
         elapsed = float(self.model.opt.timestep) if elapsed is None else elapsed
-        reference_error = self._goal - self._target
-        for index, joint_id in enumerate(self._joint_ids):
-            if not self.model.jnt_limited[joint_id]:
-                reference_error[index] = math.atan2(
-                    math.sin(reference_error[index]), math.cos(reference_error[index])
-                )
-        maximum_step = self._joint_speed * self._speed_scale * elapsed
-        step = np.clip(reference_error, -maximum_step, maximum_step)
-        self._target += step
-        return step / max(elapsed, 1e-6)
+        self._envelope_limit_mps = None
+        path = self._path
+        if path is None or elapsed <= 0:
+            return np.zeros(7)
+        if self._schedule_key != self._timing_key():
+            self._retime_locked(path)
+        advance = elapsed
+        for _ in range(12):
+            position, rate = path.sample(path.clock + advance)
+            target = path.joints_at(position) if position < path.end else self._goal.copy()
+            if not self._active_zones:
+                break
+            # Include every crossed knot, also when a late render produces a
+            # long tick. Check the actual FK, not the desired Cartesian line.
+            bounds = [path.position, *path.s[path.segment(path.position)+1:path.segment(position)+1], position]
+            points = [self.data.xpos[self._tcp_body].copy()]
+            joints = [self._target]
+            for a, b in zip(bounds, bounds[1:]):
+                for s in ((a+b)/2, b):
+                    q = path.joints_at(s)
+                    joints.append(q)
+                    points.append(self._probe_pose(q)[0])
+            edges = list(zip(points, points[1:]))
+            for zone in self._active_zones:
+                if self._path_hits_zone(joints, points, zone):
+                    self._hold_locked()
+                    self._last_error = f"path intersects protection zone: {zone['name']}"
+                    return np.zeros(7)
+            limits = [z["envelope"]["speed_mps"] for z in self._envelopes
+                      if any(segment_intersects_zone(a, b, z) for a, b in edges)]
+            self._envelope_limit_mps = min(limits, default=None)
+            if not limits:
+                break
+            length = sum(np.linalg.norm(b-a) for a, b in edges)
+            if length <= min(limits)*elapsed:
+                break
+            advance *= 0.98 * min(limits)*elapsed / length
+        else:
+            return np.zeros(7)
+        velocity = (target - self._target) / elapsed
+        self._target = target
+        path.clock += advance
+        path.position, path.rate = position, rate
+        if position >= path.end:
+            self._path = None
+        return velocity
+
+    def _timing_key(self):
+        return (self._speed_scale, self.repository.zone_revision if self.repository else 0)
+
+    def _retime_locked(self, path):
+        self._schedule_key = self._timing_key()
+        self._active_zones = self.repository.enabled_zones() if self.repository else []
+        self._envelopes = [outer for zone in self._active_zones
+                           if self._envelopes_supported and (outer := zone_envelope(zone))]
+        path.retime(self._speed_scale, self._envelopes)
+
+    def _probe_pose(self, joints):
+        self._probe.qpos[self._qpos] = joints
+        mujoco.mj_kinematics(self.model, self._probe)
+        return self._probe.xpos[self._tcp_body].copy(), self._probe.xmat[self._tcp_body].reshape(3, 3).copy()
+
+    def _install_path_locked(self, joints, label, minimum_duration=0.0, fractions=None):
+        points = [self._probe_pose(q)[0] for q in joints]
+        if self.repository:
+            for zone in self.repository.enabled_zones():
+                if self._path_hits_zone(joints, points, zone):
+                    self._last_error = f"path intersects protection zone: {zone['name']}"
+                    raise MotionRejected(self._last_error)
+        path = TeachingPath(joints, points, self._joint_speed, minimum_duration, fractions)
+        self._retime_locked(path)
+        self._target = joints[0].copy()
+        self._goal = joints[-1].copy()
+        self._path = path if np.any(np.abs(np.diff(joints, axis=0)) > 1e-12) else None
+        self._motion_label = label
+        self._last_error = None
+        self._stopped = False
+
+    def _path_hits_zone(self, joints, points, zone):
+        # The TCP curves even on a straight joint-space span. For a unit
+        # interpolation interval, chord error <= max|p''|/8. The sum of
+        # rotating link vectors bounds |p''| by reach * (sum |dq|)^2.
+        for q0, q1, p0, p1 in zip(joints, joints[1:], points, points[1:]):
+            margin = self._arm_reach * np.sum(np.abs(q1-q0))**2 / 8
+            if segment_intersects_zone(p0, p1, expanded_zone(zone, margin)):
+                return True
+        return False
 
     def _step_kinematic_servo(self, elapsed: float) -> None:
         """Advance a smooth, exact teaching servo while MuJoCo steps the scene."""
+        tcp_before = self.data.xpos[self._tcp_body].copy()
+        had_path = self._path is not None
         velocity = self._advance_reference(elapsed)
+        self._joint_velocity = velocity
         self.data.qpos[self._qpos] = self._target
         self.data.qvel[self._dofs] = velocity
         grip_step = float(np.clip(
@@ -534,9 +634,16 @@ class Simulator:
             self.data.qpos[self._object_qpos : self._object_qpos + 7] = self._inactive_object_pose
             self.data.qvel[self._object_dof : self._object_dof + 6] = 0.0
         mujoco.mj_forward(self.model, self.data)
+        self._tcp_speed_mps = float(np.linalg.norm(self.data.xpos[self._tcp_body] - tcp_before)) / max(elapsed, 1e-6)
         if self._object_grasped:
             self._place_grasped_object_locked()
             mujoco.mj_forward(self.model, self.data)
+        if had_path and self._path is None and not self._stopped:
+            position, rotation = self._tcp_pose_locked()
+            if (np.linalg.norm(position - self._tcp_goal_position) > .0005
+                    or np.trace(rotation @ self._tcp_goal_matrix.T) < 1+2*math.cos(.002)):
+                self._hold_locked()
+                self._last_error = "Motion stopped: the requested final tool pose was not reached."
 
     def _update_grasp_locked(self) -> None:
         """Latch a well-centered object and release it as the fingers open."""
@@ -1028,7 +1135,13 @@ class Simulator:
         if self.repository is None or self._renderer is None:
             return
         scene = self._renderer.scene
+        geoms = []
         for zone in self.repository.display_zones():
+            inner_color = [0.95, 0.55, 0.08, 0.27] if zone.get("preview") else [0.75, 0.12, 0.12, 0.28]
+            geoms.append((zone, inner_color))
+            if self._envelopes_supported and (outer := zone_envelope(zone)) is not None:
+                geoms.append((outer, [0.20, 0.74, 0.96, 0.16]))
+        for zone, color in geoms:
             if scene.ngeom >= scene.maxgeom:
                 break
             shape = zone.get("shape", "box")
@@ -1058,10 +1171,7 @@ class Simulator:
                 size,
                 position,
                 np.eye(3).reshape(9),
-                np.array(
-                    [0.95, 0.55, 0.08, 0.27] if zone.get("preview") else [0.75, 0.12, 0.12, 0.28],
-                    dtype=np.float32,
-                ),
+                np.asarray(color, dtype=np.float32),
             )
             scene.ngeom += 1
 
@@ -1088,6 +1198,8 @@ class Simulator:
             def validate(zone: dict[str, Any]) -> None:
                 if not zone.get("enabled", True):
                     return
+                if not self._envelopes_supported and zone.get("envelope"):
+                    raise MotionRejected("Slowdown envelopes are available only in the kinematic simulator.")
                 if external and external_tcp is None:
                     raise MotionRejected("The tool position is unavailable. Wait for the simulator before activating a zone.")
                 tcp = external_tcp if external else self._tcp_pose_locked()[0]
@@ -1095,10 +1207,10 @@ class Simulator:
                     raise MotionRejected(
                         "The tool center point is inside this zone. Move the robot or adjust the zone before activating it."
                     )
-                current = self.data.qpos[self._qpos].copy()
-                if not external and not np.allclose(current, self._goal, atol=1e-8, rtol=0.0):
-                    path = self._joint_path_positions_locked(current, self._goal)
-                    if any(segment_intersects_zone(a, b, zone) for a, b in zip(path, path[1:])):
+                if not external and self._path is not None:
+                    plan = self._path
+                    first = plan.segment(plan.position)+1
+                    if self._path_hits_zone([self._target, *plan.q[first:]], [tcp, *plan.xyz[first:]], zone):
                         raise MotionRejected("The tool is moving through this zone. Stop or wait for the motion before activating it.")
             yield validate
 
@@ -1260,9 +1372,7 @@ class Simulator:
             self._calibration_estimate = None
             self._calibration_validation = None
             self._calibration_active_matrix = None
-            self._goal = HOME.copy()
-            self._tcp_goal_position, self._tcp_goal_matrix = self._tcp_pose_for_joints_locked(HOME)
-            self._stopped = False
+            self.go_home()
         return self.calibration_state()
 
     def calibration_next(self) -> dict[str, Any]:
@@ -1525,7 +1635,9 @@ class Simulator:
                 "joints": q.tolist(),
                 "joint_targets": self._goal.tolist(),
                 "controller_targets": self._target.tolist(),
-                "joint_velocities": self.data.qvel[self._dofs].tolist(),
+                "joint_velocities": self._joint_velocity.tolist(),
+                "motion_active": self._path is not None or abs(self._gripper_target-self._gripper_reference) > 1e-9,
+                "motion_label": self._motion_label,
                 "joint_limits": [
                     [
                         math.degrees(float(self.model.jnt_range[joint_id, 0])),
@@ -1570,6 +1682,9 @@ class Simulator:
                     "yaw": math.degrees(object_yaw),
                 },
                 "speed_scale": self._speed_scale,
+                "full_scale_speed_estimate_mps": self._full_scale_speed_estimate_locked(),
+                "tcp_speed_mps": self._tcp_speed_mps,
+                "envelope_limit_mps": self._envelope_limit_mps,
                 "mode": self._mode,
                 "mode_title": SIMULATION_MODES[self._mode]["title"],
                 "mode_description": SIMULATION_MODES[self._mode]["description"],
@@ -1749,19 +1864,31 @@ class Simulator:
 
     def go_home(self) -> dict[str, Any]:
         """Command the configured home posture through the normal motion path."""
-        return self.set_joint_targets(HOME)
+        return self.set_joint_targets(HOME, label="Home")
+
+    def _hold_locked(self):
+        self._path = None
+        self._target = self.data.qpos[self._qpos].copy()
+        self._goal = self._target.copy()
+        self._joint_velocity[:] = 0.0
+        self._tcp_speed_mps = 0.0
+        self._envelope_limit_mps = None
+        self._tcp_goal_position, self._tcp_goal_matrix = self._tcp_pose_locked()
+        self._gripper_target = self._gripper_reference
+        self._stopped = True
+        self._last_step_at = None
+        self.data.ctrl[:] = 0
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
-            current = self.data.qpos[self._qpos].copy()
-            self._goal = current.copy()
-            self._target = current
-            self._tcp_goal_position, self._tcp_goal_matrix = self._tcp_pose_locked()
-            self._gripper_target = self._gripper_reference
-            self._stopped = True
-            self._last_step_at = None
-            self.data.ctrl[:] = 0
+            self._hold_locked()
+            self._last_error = None
         return self.state()
+
+    def report_rejection(self, message):
+        """Retain a rejected manual request for all views of this instance."""
+        with self._lock:
+            self._last_error = message
 
     def set_speed_scale(self, value: float) -> dict[str, Any]:
         scale = float(value)
@@ -1816,12 +1943,14 @@ class Simulator:
             self._render_disabled = False
         return self.state()
 
-    def set_gripper(self, target: float) -> dict[str, Any]:
+    def set_gripper(self, target: float, *, label="Gripper") -> dict[str, Any]:
         value = float(target)
         if not 0.0 <= value <= 1.0:
             raise MotionRejected("gripper target must be between 0 and 1")
         with self._lock:
             self._gripper_target = value
+            self._motion_label = label
+            self._last_error = None
             self._stopped = False
         return self.state()
 
@@ -1906,20 +2035,15 @@ class Simulator:
             target[index] += float(delta)
         return self.set_joint_targets(target)
 
-    def set_joint_targets(self, joints: Iterable[float]) -> dict[str, Any]:
+    def set_joint_targets(self, joints: Iterable[float], *, label="Joint target") -> dict[str, Any]:
         target = _vector(joints, 7, "joints")
         with self._lock:
             target = self._clamp_joints(target)
             current = self.data.qpos[self._qpos].copy()
             target = self._nearest_joint_targets_locked(current, target)
-            path = self._joint_path_positions_locked(current, target)
-            self._reject_zones(path)
-            self._goal = target
-            self._tcp_goal_position, self._tcp_goal_matrix = (
-                self._tcp_pose_for_joints_locked(target)
-            )
-            self._stopped = False
-            self._last_error = None
+            count = max(2, math.ceil(np.max(np.abs(target-current)) / 0.015))
+            self._install_path_locked(np.linspace(current, target, count+1), label)
+            self._tcp_goal_position, self._tcp_goal_matrix = self._probe_pose(target)
         return self.state()
 
     def jog_cartesian(self, delta: Iterable[float]) -> dict[str, Any]:
@@ -1953,112 +2077,101 @@ class Simulator:
         quaternion: Iterable[float] | None = None,
         *,
         matrix: np.ndarray | None = None,
+        label="Cartesian target",
+        bezier_controls=None,
+        minimum_duration=0.0,
     ) -> dict[str, Any]:
         desired_position = _vector(position, 3, "position")
         desired_matrix = matrix
         if quaternion is not None:
             desired_matrix = _quaternion_to_matrix(_vector(quaternion, 4, "quaternion"))
         with self._lock:
-            current_position, _ = self._tcp_pose_locked()
+            start, rotation = self._tcp_pose_locked()
             if desired_matrix is None:
                 desired_matrix = self._tcp_goal_matrix.copy()
-            self._reject_zones([current_position, desired_position])
-            target = self._solve_ik_locked(
-                desired_position, desired_matrix
-            )
-            current = self.data.qpos[self._qpos].copy()
-            target = self._nearest_joint_targets_locked(current, target)
-            path = self._joint_path_positions_locked(current, target)
-            self._reject_zones(path)
-            self._goal = target
+            controls = [] if bezier_controls is None else [_vector(p, 3, "Bezier control") for p in bezier_controls]
+            if controls and len(controls) != 2:
+                raise MotionRejected("a Cartesian Bezier curve requires two control points")
+            if not controls:
+                self._reject_zones([start, desired_position])
+            q0, q1 = _matrix_to_quaternion(rotation), _matrix_to_quaternion(desired_matrix)
+            length = sum(np.linalg.norm(d) for d in np.diff([start, *controls, desired_position], axis=0))
+            angle = 2*math.acos(min(1.0, abs(float(q0 @ q1))))
+            if length > 5.0:
+                raise MotionRejected("Cartesian path exceeds the teaching workspace")
+            count = max(2, math.ceil(length/0.006), math.ceil(angle/0.035))
+            joints = [self.data.qpos[self._qpos].copy()]
+            fractions = [0.]
+
+            def pose(f):
+                position = ((1-f)*start + f*desired_position if not controls else
+                            (1-f)**3*start + 3*(1-f)**2*f*controls[0] +
+                            3*(1-f)*f*f*controls[1] + f**3*desired_position)
+                return position, _quaternion_to_matrix(_slerp_quaternion(q0, q1, f))
+
+            def append(a, b, depth=0):
+                p, r = pose(b)
+                q = self._solve_ik_locked(p, r, seed=joints[-1])
+                mid = (a+b)/2
+                wanted_p, wanted_r = pose(mid)
+                actual_p, actual_r = self._probe_pose((q+joints[-1])/2)
+                if (np.max(np.abs(q-joints[-1])) > 0.025 or np.linalg.norm(actual_p-wanted_p) > .0004
+                        or np.trace(wanted_r @ actual_r.T) < 1+2*math.cos(.002)):
+                    if depth == 8:
+                        raise MotionRejected("Cartesian path cannot be followed continuously")
+                    append(a, mid, depth+1)
+                    append(mid, b, depth+1)
+                else:
+                    joints.append(q)
+                    fractions.append(b)
+
+            try:
+                for i in range(count):
+                    append(i/count, (i+1)/count)
+            except MotionRejected as exc:
+                self._last_error = str(exc)
+                raise
+            self._install_path_locked(joints, label, minimum_duration, fractions)
             self._tcp_goal_position = desired_position.copy()
             self._tcp_goal_matrix = desired_matrix.copy()
-            self._stopped = False
-            self._last_error = None
         return self.state()
 
     def motion_time_remaining(self) -> float:
         """Estimate settling time using the same speed limits as the servo."""
         with self._lock:
-            current = self.data.qpos[self._qpos]
-            remaining = self._nearest_joint_targets_locked(current, self._goal) - current
-            joint_time = np.max(np.abs(remaining) / (self._joint_speed * self._speed_scale))
+            path = self._path
+            if path is not None and self._schedule_key != self._timing_key():
+                self._retime_locked(path)
+            joint_time = path.times[-1] - path.clock if path is not None else 0
             gripper_time = abs(self._gripper_target - self._gripper_reference) / self._gripper_speed
             return max(float(joint_time), gripper_time)
 
+    def _full_scale_speed_estimate_locked(self) -> float:
+        """Instantaneous linear speed bound from the servo joint limits at this pose."""
+        jacobian = np.zeros((3, self.model.nv))
+        mujoco.mj_jacBody(self.model, self.data, jacobian, None, self._tcp_body)
+        # A linear Jacobian maps the joint-rate box to a convex set. The
+        # maximum velocity norm occurs at one of its mapped corners.
+        velocities = self._full_speed_joint_corners @ jacobian[:, self._dofs].T
+        return float(np.max(np.linalg.norm(velocities, axis=1)))
+
     def execute_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        label = action.get("name") or "Action"
         if action.get("type") == "joint":
-            result = self.set_joint_targets(action["joints"])
+            result = self.set_joint_targets(action["joints"], label=label)
         elif action.get("type") == "cartesian":
-            result = self.set_cartesian_target(action["position"], action.get("quaternion"))
+            result = self.set_cartesian_target(
+                action["position"], action.get("quaternion"), label=label,
+                bezier_controls=action.get("bezier_controls"),
+                minimum_duration=float(action.get("duration", 2)) if action.get("smooth") else 0,
+            )
         elif action.get("type") == "gripper":
-            return self.set_gripper(action["gripper"])
+            return self.set_gripper(action["gripper"], label=label)
         else:
             raise MotionRejected("unknown action type")
         if "gripper" in action:
-            result = self.set_gripper(action["gripper"])
+            result = self.set_gripper(action["gripper"], label=label)
         return result
-
-    def follow_cartesian_curve(
-        self,
-        position: Iterable[float],
-        quaternion: Iterable[float],
-        *,
-        duration: float,
-        bezier_controls: Iterable[Iterable[float]] | None = None,
-        cancel_event: threading.Event | None = None,
-        period: float = 0.04,
-    ) -> bool:
-        """Stream a minimum-jerk Cartesian curve instead of stopping at waypoints."""
-        end_position = _vector(position, 3, "position")
-        end_quaternion = _normalized_quaternion(quaternion)
-        with self._lock:
-            start_position, start_matrix = self._tcp_pose_locked()
-            start_quaternion = _matrix_to_quaternion(start_matrix)
-
-        controls = None
-        if bezier_controls is not None:
-            controls = [
-                _vector(point, 3, "Bezier control point")
-                for point in bezier_controls
-            ]
-            if len(controls) != 2:
-                raise MotionRejected("a Cartesian Bezier curve requires two control points")
-
-        sample_count = max(2, int(math.ceil(float(duration) / period)))
-        started = time.monotonic()
-        for index in range(1, sample_count + 1):
-            if cancel_event is not None and cancel_event.is_set():
-                return False
-            phase = index / sample_count
-            progress = phase**3 * (10.0 + phase * (-15.0 + 6.0 * phase))
-            if controls is None:
-                sample_position = (
-                    start_position + progress * (end_position - start_position)
-                )
-            else:
-                inverse = 1.0 - progress
-                sample_position = (
-                    inverse**3 * start_position
-                    + 3.0 * inverse**2 * progress * controls[0]
-                    + 3.0 * inverse * progress**2 * controls[1]
-                    + progress**3 * end_position
-                )
-            sample_quaternion = _slerp_quaternion(
-                start_quaternion, end_quaternion, progress
-            )
-            with self._lock:
-                if cancel_event is not None and cancel_event.is_set():
-                    return False
-                self.set_cartesian_target(sample_position, sample_quaternion)
-            deadline = started + index * float(duration) / sample_count
-            wait = max(0.0, deadline - time.monotonic())
-            if cancel_event is not None:
-                if cancel_event.wait(wait):
-                    return False
-            elif wait:
-                time.sleep(wait)
-        return True
 
     def _tcp_pose_locked(self) -> tuple[np.ndarray, np.ndarray]:
         return self.data.xpos[self._tcp_body].copy(), self.data.xmat[self._tcp_body].reshape(3, 3).copy()
@@ -2094,54 +2207,32 @@ class Simulator:
                     result[index] = current[index] + math.atan2(math.sin(delta), math.cos(delta))
         return result
 
-    def _joint_path_positions_locked(self, start: np.ndarray, end: np.ndarray) -> list[np.ndarray]:
-        saved = self.data.qpos[self._qpos].copy()
-        distance = float(np.max(np.abs(end - start)))
-        count = max(2, int(math.ceil(distance / 0.05)) + 1)
-        positions = []
-        try:
-            for fraction in np.linspace(0.0, 1.0, count):
-                self.data.qpos[self._qpos] = start + fraction * (end - start)
-                mujoco.mj_forward(self.model, self.data)
-                positions.append(self.data.xpos[self._tcp_body].copy())
-        finally:
-            self.data.qpos[self._qpos] = saved
-            mujoco.mj_forward(self.model, self.data)
-        return positions
-
-    def _solve_ik_locked(self, position: np.ndarray, rotation: np.ndarray) -> np.ndarray:
-        saved = self.data.qpos[self._qpos].copy()
-        q = saved.copy()
+    def _solve_ik_locked(self, position, rotation, *, seed=None):
+        # Rotation-vector error in the same world frame as mj_jacBody.
+        # Unlike the skew part of a matrix, its norm is pi at a half-turn.
+        q = self.data.qpos[self._qpos].copy() if seed is None else seed.copy()
         jac_pos = np.zeros((3, self.model.nv))
-        jac_rot = np.zeros((3, self.model.nv))
-        try:
-            for _ in range(120):
-                self.data.qpos[self._qpos] = q
-                mujoco.mj_forward(self.model, self.data)
-                actual_p, actual_r = self._tcp_pose_locked()
-                pos_error = position - actual_p
-                rot_error = 0.5 * (
-                    np.cross(actual_r[:, 0], rotation[:, 0])
-                    + np.cross(actual_r[:, 1], rotation[:, 1])
-                    + np.cross(actual_r[:, 2], rotation[:, 2])
-                )
-                error = np.concatenate((pos_error, rot_error))
-                if np.linalg.norm(pos_error) < 1e-3 and np.linalg.norm(rot_error) < 5e-3:
-                    return self._clamp_joints(q)
-                mujoco.mj_jacBody(self.model, self.data, jac_pos, jac_rot, self._tcp_body)
-                jacobian = np.vstack((jac_pos[:, self._dofs], jac_rot[:, self._dofs]))
-                damping = 0.04
-                step = jacobian.T @ np.linalg.solve(
-                    jacobian @ jacobian.T + damping * damping * np.eye(6), error
-                )
-                q += np.clip(step, -0.12, 0.12)
-                for i, joint_id in enumerate(self._joint_ids):
-                    if self.model.jnt_limited[joint_id]:
-                        q[i] = np.clip(q[i], *self.model.jnt_range[joint_id])
-            raise MotionRejected("Cartesian target is unreachable")
-        finally:
-            self.data.qpos[self._qpos] = saved
-            mujoco.mj_forward(self.model, self.data)
+        jac_rot = np.zeros_like(jac_pos)
+        for _ in range(120):
+            actual_p, actual_r = self._probe_pose(q)
+            quat = _matrix_to_quaternion(rotation @ actual_r.T)
+            if quat[0] < 0:
+                quat = -quat
+            sine = np.linalg.norm(quat[1:])
+            rot_error = quat[1:] * (2*math.atan2(sine, quat[0]) / sine if sine > 1e-12 else 2.0)
+            pos_error = position - actual_p
+            if np.linalg.norm(pos_error) < 0.00008 and np.linalg.norm(rot_error) < 0.0005:
+                return self._clamp_joints(q)
+            mujoco.mj_comPos(self.model, self._probe)
+            mujoco.mj_jacBody(self.model, self._probe, jac_pos, jac_rot, self._tcp_body)
+            jac = np.vstack((jac_pos[:, self._dofs], jac_rot[:, self._dofs]))
+            step = jac.T @ np.linalg.solve(jac @ jac.T + 0.025**2*np.eye(6),
+                                           np.r_[pos_error, rot_error])
+            q += np.clip(step, -0.12, 0.12)
+            for i, joint in enumerate(self._joint_ids):
+                if self.model.jnt_limited[joint]:
+                    q[i] = np.clip(q[i], *self.model.jnt_range[joint])
+        raise MotionRejected("Cartesian path is unreachable at the requested position or orientation")
 
     def _reject_zones(self, points: Iterable[Iterable[float]]) -> None:
         if self.repository is None:

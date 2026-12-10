@@ -80,6 +80,27 @@ def _zone_center(zone: dict[str, Any]) -> list[float]:
     return [float(value) for value in center]
 
 
+def zone_envelope(zone: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the enlarged geometry, independent of the inner zone's active flag."""
+    settings = zone.get("envelope")
+    if not settings:
+        return None
+    return expanded_zone(zone, settings["thickness_m"])
+
+
+def expanded_zone(zone: dict[str, Any], thickness: float) -> dict[str, Any]:
+    """Conservative outer geometry, also covering the original caps/corners."""
+    outer = {**zone, "enabled": True}
+    if zone.get("shape", "box") == "box":
+        outer["min"] = [value - thickness for value in zone["min"]]
+        outer["max"] = [value + thickness for value in zone["max"]]
+    else:
+        outer["radius"] += thickness
+        if zone["shape"] == "cylinder":
+            outer["height"] += 2 * thickness
+    return outer
+
+
 def zone_overlaps_bounds(zone: dict[str, Any], low: Iterable[float], high: Iterable[float]) -> bool:
     """Test a zone against a robot geometry's world-aligned bounding box."""
     lo, hi = list(low), list(high)
@@ -139,6 +160,7 @@ class Repository:
         self._lock = threading.RLock()
         self._data: dict[str, list[dict[str, Any]]] = {kind: [] for kind in KINDS}
         self._preview_zone: dict[str, Any] | None = None
+        self.zone_revision = 0
         self._load()
 
     def _load(self) -> None:
@@ -323,6 +345,15 @@ class Repository:
                 if value["radius"] <= 0 or (shape == "cylinder" and value["height"] <= 0):
                     raise RepositoryError("zone dimensions must be positive numbers")
             value["enabled"] = bool(value.get("enabled", True))
+            if value.get("envelope") is not None:
+                try:
+                    thickness = float(value["envelope"]["thickness_m"])
+                    speed = float(value["envelope"]["speed_mps"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise RepositoryError("envelope requires a thickness and a TCP speed limit") from exc
+                if not 0.001 <= thickness <= 2.0 or not 0.001 <= speed <= 0.10:
+                    raise RepositoryError("envelope thickness must be 0.1–200 cm and speed must be 0.1–10 cm/s")
+                value["envelope"] = {"thickness_m": thickness, "speed_mps": speed}
         return value
 
     def list(self, kind: str) -> list[dict[str, Any]]:
@@ -354,6 +385,8 @@ class Repository:
             if validate_candidate is not None:
                 validate_candidate(value)
             self._data[kind].append(value)
+            if kind == "zones":
+                self.zone_revision += 1
             self._save()
             return deepcopy(value)
 
@@ -374,6 +407,8 @@ class Repository:
                     if validate_candidate is not None:
                         validate_candidate(value)
                     self._data[kind][index] = value
+                    if kind == "zones":
+                        self.zone_revision += 1
                     self._save()
                     return deepcopy(value)
         raise KeyError(item_id)
@@ -384,6 +419,8 @@ class Repository:
             for index, item in enumerate(self._data[kind]):
                 if item.get("id") == item_id:
                     removed = self._data[kind].pop(index)
+                    if kind == "zones":
+                        self.zone_revision += 1
                     if kind == "actions":
                         for sequence in self._data["sequences"]:
                             sequence["action_ids"] = [
@@ -407,6 +444,13 @@ class Repository:
             if self._preview_zone is not None:
                 zones.append(deepcopy(self._preview_zone))
             return zones
+
+    def active_envelopes(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                outer for zone in self._data["zones"]
+                if zone.get("enabled", True) and (outer := zone_envelope(zone)) is not None
+            ]
 
     def set_preview_zone(self, item: dict[str, Any]) -> dict[str, Any]:
         """Display a non-persistent zone without applying motion restrictions."""

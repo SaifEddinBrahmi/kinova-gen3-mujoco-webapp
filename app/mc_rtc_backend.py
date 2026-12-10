@@ -47,7 +47,9 @@ class McRtcBackend:
         # The bundled MuJoCo model allocates a 640-pixel offscreen framebuffer.
         # Keep the browser mirror within that limit so headless rendering works
         # on the same model used by mc_mujoco.
-        self._view = Simulator(repository, autostart=False, render_size=(640, 480), mode=mode)
+        self._view = Simulator(
+            repository, autostart=False, render_size=(640, 480), mode=mode, envelopes_supported=False,
+        )
         # MuJoCo's OpenGL context must stay on one thread. HTTP requests can
         # arrive on many threads, so keep the browser mirror renderer here.
         self._mirror_thread = threading.Thread(

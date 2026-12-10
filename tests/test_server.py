@@ -10,6 +10,39 @@ from simulation.kinova_webapp.app.server import ApiHandler, KinovaServer
 
 
 class ServerHelpersTests(unittest.TestCase):
+    def test_slowdown_only_extends_timeout_while_the_sequence_makes_progress(self):
+        for progressing in (True, False):
+            with self.subTest(progressing=progressing), tempfile.TemporaryDirectory() as directory:
+                repository = Repository(Path(directory) / "store.json")
+                action = repository.create("actions", {"name": "Turn", "type": "joint", "joints": [1.0] * 7})
+                simulator = Mock(spec=["execute_action", "state", "stop"])
+                clock = SimpleNamespace(now=0.0)
+                clock.monotonic = lambda: clock.now
+
+                def sleep(_):
+                    clock.now += 1.0
+
+                def state():
+                    joint = min(1.0, clock.now / 24) if progressing else 0.0
+                    return {
+                        "joints": [joint] * 7, "joint_targets": [1.0] * 7,
+                        "gripper": 0.0, "gripper_target": 0.0, "envelope_limit_mps": 0.05,
+                    }
+
+                clock.sleep = sleep
+                simulator.state.side_effect = state
+                with patch("http.server.ThreadingHTTPServer.__init__", return_value=None):
+                    server = KinovaServer(("127.0.0.1", 0), repository, simulator)
+                with patch("simulation.kinova_webapp.app.server.time", clock):
+                    server.start_sequence({"steps": [{"type": "action", "action_id": action["id"]}]})
+                    server._sequence_thread.join(timeout=2)
+                self.assertEqual(server.sequence_status()["status"], "completed" if progressing else "failed")
+                if progressing:
+                    self.assertGreater(clock.now, 8.0)
+                    simulator.stop.assert_not_called()
+                else:
+                    simulator.stop.assert_called_once()
+
     def test_home_sequence_and_manual_command_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             repository = Repository(Path(directory) / "store.json")
@@ -27,6 +60,7 @@ class ServerHelpersTests(unittest.TestCase):
             server.start_sequence(repository.get("sequences", sequence["id"]))
             server._sequence_thread.join(timeout=2)
             self.assertEqual(server.sequence_status()["status"], "completed")
+            self.assertEqual(server.sequence_status()["step_label"], "Home")
             simulator.go_home.assert_called_once()
 
             server.start_sequence({

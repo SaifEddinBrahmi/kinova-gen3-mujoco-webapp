@@ -45,6 +45,7 @@ JSON API (all request bodies and successful non-frame responses are JSON):
        Zone shapes are box, sphere and vertical cylinder. Box POST accepts
        {name,shape:"box",center:{x,y,z},size:{x,y,z}}. Sphere uses radius;
        cylinder uses radius and height. Cylinders are aligned with base Z.
+       Optional envelope: {thickness_m, speed_mps}, or null to turn it off.
 
 Errors use {"error":"message"}. Unknown API routes return 404. Files beneath
 this directory are served for the standalone frontend, with index.html as root.
@@ -130,6 +131,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                     return self._error(
                         HTTPStatus.CONFLICT, "Stop the running sequence before sending another motion command."
                     )
+                history = self.app.sequence_status()
+                if (not history["running"] and history["status"] != "idle" and
+                        (parts == ["stop"] or (is_motion_request and parts[0] in
+                         {"home", "jog", "gripper", "targets", "actions"}))):
+                    self.app.reset_sequence_status()
                 return self._route(method, path)
         return self._route(method, path)
 
@@ -257,7 +263,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 body = self._body()
                 return self._json(
                     HTTPStatus.OK,
-                    self.app.simulator.set_gripper(body.get("target", body.get("position"))),
+                    self.app.simulator.set_gripper(body.get("target", body.get("position")), **self._draft_label(body)),
                 )
             if method == "PATCH" and parts == ["object"]:
                 return self._json(
@@ -299,15 +305,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                     ),
                 )
             if method == "POST" and parts == ["targets", "joints"]:
+                body = self._body()
+                label = self._draft_label(body)
                 return self._json(
-                    HTTPStatus.OK, self.app.simulator.set_joint_targets(self._body().get("joints"))
+                    HTTPStatus.OK, self.app.simulator.set_joint_targets(body.get("joints"), **label)
                 )
             if method == "POST" and parts == ["targets", "cartesian"]:
                 body = self._body()
                 return self._json(
                     HTTPStatus.OK,
                     self.app.simulator.set_cartesian_target(
-                        body.get("position"), body.get("quaternion")
+                        body.get("position"), body.get("quaternion"), **self._draft_label(body)
                     ),
                 )
             # Keep the temporary zone workflow outside the generic resource
@@ -335,12 +343,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         except KeyError:
             self._error(HTTPStatus.NOT_FOUND, "resource not found")
         except (MotionRejected, RepositoryError, TypeError, ValueError) as exc:
+            if (isinstance(exc, MotionRejected) and isinstance(self.app.simulator, Simulator)
+                    and method == "POST" and (parts[0] in {"home", "targets", "jog", "gripper"}
+                    or (parts[0] == "actions" and parts[-1] in {"execute", "run"}))):
+                self.app.simulator.report_rejection(str(exc))
             self._error(HTTPStatus.BAD_REQUEST, str(exc))
         except json.JSONDecodeError:
             self._error(HTTPStatus.BAD_REQUEST, "invalid JSON body")
         except Exception as exc:
             self.log_error("request failed: %s", exc)
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal server error")
+
+    def _draft_label(self, body):
+        if isinstance(self.app.simulator, Simulator) and isinstance(body.get("name"), str) and body["name"].strip():
+            return {"label": body["name"].strip()[:60]}
+        return {}
 
     def _resource(self, method: str, parts: list[str]) -> None:
         kind = parts[0]
@@ -498,6 +515,7 @@ class KinovaServer(ThreadingHTTPServer):
         self._sequence_id: str | None = None
         self._sequence_name: str | None = None
         self._sequence_current_step = 0
+        self._sequence_step_label = ""
         self._sequence_total_steps = 0
         super().__init__(address, ApiHandler)
 
@@ -541,6 +559,7 @@ class KinovaServer(ThreadingHTTPServer):
             "id": self._sequence_id,
             "name": self._sequence_name,
             "current_step": self._sequence_current_step,
+            "step_label": self._sequence_step_label,
             "total_steps": self._sequence_total_steps,
         }
 
@@ -562,6 +581,7 @@ class KinovaServer(ThreadingHTTPServer):
         self._sequence_name = str(sequence.get("name", "")) or None
         self._sequence_current_step = 0
         self._sequence_total_steps = len(steps)
+        self._sequence_step_label = ""
 
         def run() -> None:
             try:
@@ -578,43 +598,37 @@ class KinovaServer(ThreadingHTTPServer):
                         self._sequence_status = "cancelled"
                         return
                     if step["type"] == "delay":
+                        self._sequence_step_label = f"Wait {float(step['seconds']):g} s"
                         if self._sequence_cancel.wait(float(step["seconds"])):
                             self._sequence_status = "cancelled"
                             return
                         continue
                     action_id = step["action_id"]
                     action = {} if action_id == HOME_ACTION_ID else self.repository.get("actions", action_id)
-                    if action.get("type") == "cartesian" and action.get("smooth"):
-                        completed = self.simulator.follow_cartesian_curve(
-                            action["position"],
-                            action.get("quaternion", self.simulator.state()["tcp"]["quaternion"]),
-                            duration=float(action.get("duration", 2.0)),
-                            bezier_controls=action.get("bezier_controls"),
-                            cancel_event=self._sequence_cancel,
-                        )
-                        if not completed:
+                    self._sequence_step_label = action.get("name", "Home")
+                    with self.motion_lock:
+                        if self._sequence_cancel.is_set():
                             self._sequence_status = "cancelled"
                             return
-                    else:
-                        with self.motion_lock:
-                            if self._sequence_cancel.is_set():
-                                self._sequence_status = "cancelled"
-                                return
-                            if action_id == HOME_ACTION_ID:
-                                self.simulator.go_home()
-                            else:
-                                self.simulator.execute_action(action)
+                        if action_id == HOME_ACTION_ID:
+                            self.simulator.go_home()
+                        else:
+                            self.simulator.execute_action(action)
                     timeout = 90.0 if action_id == HOME_ACTION_ID else float(action.get("duration", 2.0)) + 6.0
                     # The time needed for the same action increases at lower servo speeds.
                     estimate = getattr(self.simulator, "motion_time_remaining", None)
                     if estimate is not None:
                         timeout = max(timeout, 1.5 * estimate() + 2.0)
-                    deadline = time.monotonic() + timeout
+                    last_poll = time.monotonic()
+                    deadline = last_poll + timeout
+                    best_error = float("inf")
                     while time.monotonic() < deadline:
                         if self._sequence_cancel.is_set():
                             self._sequence_status = "cancelled"
                             return
                         state = self.simulator.state()
+                        if state.get("stopped") and state.get("error"):
+                            raise MotionRejected(state["error"])
                         joint_errors = [
                             abs(a - b)
                             for a, b in zip(state["joints"], state["joint_targets"])
@@ -622,7 +636,18 @@ class KinovaServer(ThreadingHTTPServer):
                         gripper_error = abs(
                             float(state["gripper"]) - float(state["gripper_target"])
                         )
-                        if max(joint_errors, default=0.0) < 0.025 and gripper_error < 0.01:
+                        now = time.monotonic()
+                        error = sum(joint_errors) + gripper_error
+                        if error < best_error - 1e-8:
+                            # Do not charge progress made under a slowdown cap
+                            # against the nominal travel budget. A stalled
+                            # action still times out.
+                            if state.get("envelope_limit_mps") is not None:
+                                deadline += now - last_poll
+                            best_error = error
+                        last_poll = now
+                        if (not state.get("motion_active")
+                                and max(joint_errors, default=0.0) < 0.025 and gripper_error < 0.01):
                             break
                         time.sleep(0.02)
                     else:
@@ -659,6 +684,7 @@ class KinovaServer(ThreadingHTTPServer):
         self._sequence_id = None
         self._sequence_name = None
         self._sequence_current_step = 0
+        self._sequence_step_label = ""
         self._sequence_total_steps = 0
 
 
