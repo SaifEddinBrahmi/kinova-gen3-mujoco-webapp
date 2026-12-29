@@ -75,6 +75,83 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(removed["id"], action["id"])
         self.assertEqual(json.loads(self.path.read_text())["actions"], [])
 
+    def test_copy_action_preserves_motion_without_retargeting_sequences(self):
+        source = self.repository.create("actions", {
+            "name": "Grasp", "type": "cartesian", "position": [.556, .001, .069],
+            "quaternion": [.5] * 4, "duration": 2.5,
+            "bezier_controls": [[.45, 0, .3], [.5, 0, .2]],
+        })
+        sequence = self.repository.create("sequences", {"name":"Demo", "action_ids":[source["id"]]})
+        first = self.repository.copy_action(source["id"])
+        second = self.repository.copy_action(source["id"])
+        third = self.repository.copy_action(first["id"])
+        self.assertEqual(len({a["id"] for a in (source, first, second, third)}), 4)
+        for number, action in enumerate((first, second, third), 1):
+            self.assertEqual(action["name"], f"Grasp_copy_{number}")
+            self.assertEqual({**action, "id":source["id"], "name":"Grasp"}, source)
+        self.repository.update("actions", first["id"], {"position":[.4, .1, .2]})
+        saved = Repository(self.path)
+        self.assertEqual(saved.get("actions", source["id"]), source)
+        self.assertEqual(saved.get("sequences", sequence["id"]), sequence)
+        self.assertEqual(saved.get("actions", second["id"]), second)
+        with self.assertRaises(KeyError):
+            self.repository.copy_action("missing")
+
+    def test_copy_with_edits_preserves_motion_settings_and_validates_before_creating(self):
+        source = self.repository.create("actions", {
+            "name":"Pick", "type":"cartesian", "position":[.535, .1, .072],
+            "quaternion":[.5]*4, "smooth":True, "duration":2.5, "gripper":.42,
+        })
+        with self.assertRaises(RepositoryError):
+            self.repository.copy_action(source["id"], {"position":[.4]})
+        with self.assertRaises(RepositoryError):
+            self.repository.copy_action(source["id"], {"type":"joint", "joints":[0]*7})
+        self.assertEqual(self.repository.list("actions"), [source])
+        target = self.repository.copy_action(source["id"], {
+            "name":"Pre-grasp", "position":[.435, .1, .072], "id":source["id"],
+        })
+        self.assertNotEqual(target["id"], source["id"])
+        self.assertEqual(target["name"], "Pre-grasp")
+        for key in ("quaternion", "gripper", "smooth", "duration"):
+            self.assertEqual(target[key], source[key])
+        self.assertEqual(Repository(self.path).get("actions", source["id"]), source)
+
+    def test_concurrent_copies_fit_the_action_editor_and_avoid_existing_names(self):
+        name = "A" * 60
+        source = self.repository.create("actions", {"name":name, "type":"gripper", "gripper":.35})
+        self.repository.create("actions", {"name":"a" * 53 + "_copy_1", "type":"gripper", "gripper":0})
+        threads = [threading.Thread(target=self.repository.copy_action, args=(source["id"],)) for _ in range(10)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        copies = Repository(self.path).list("actions")[2:]
+        self.assertEqual(len(copies), 10)
+        for number, action in enumerate(copies, 2):
+            suffix = f"_copy_{number}"
+            self.assertEqual(action["name"], name[:-len(suffix)] + suffix)
+            self.assertEqual(action["gripper"], .35)
+
+    def test_duplicate_sequence_keeps_home_delays_and_independent_reused_actions(self):
+        action = self.repository.create("actions", {"name":"Open", "type":"gripper", "gripper":0})
+        step = {"type":"action", "action_id":action["id"]}
+        steps = [{"type":"action", "action_id":"__home__"}, step, {"type":"delay", "seconds":.35}, step]
+        original = self.repository.create("sequences", {"name":"Transfer", "steps":steps})
+        first = self.repository.copy_sequence(original["id"])
+        second = self.repository.copy_sequence(first["id"])
+        self.assertEqual([first["name"], second["name"]], ["Transfer_copy_1", "Transfer_copy_2"])
+        self.assertEqual(first["steps"][0], steps[0])
+        self.assertEqual(first["steps"][2], steps[2])
+        copied = first["steps"][1]["action_id"]
+        self.assertEqual(copied, first["steps"][3]["action_id"])
+        self.assertNotEqual(copied, action["id"])
+        self.assertEqual(len(self.repository.list("actions")), 3)
+        self.repository.update("actions", copied, {"gripper": .6})
+        saved = Repository(self.path)
+        self.assertEqual(saved.get("actions", action["id"])["gripper"], 0.)
+        self.assertEqual(saved.get("sequences", original["id"]), original)
+        self.assertEqual(saved.get("sequences", first["id"]), first)
+
     def test_sequence_references_and_action_delete(self):
         action = self.repository.create(
             "actions", {"name": "A", "type": "cartesian", "position": [0.4, 0, 0.3]}

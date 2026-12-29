@@ -49,6 +49,8 @@ class McRtcBackend:
         # on the same model used by mc_mujoco.
         self._view = Simulator(
             repository, autostart=False, render_size=(640, 480), mode=mode, envelopes_supported=False,
+            s2_object_xy=None,  # The external controller uses the XML object's original pose.
+            require_calibration=False,  # This read-only mirror has no virtual calibration exercise.
         )
         # MuJoCo's OpenGL context must stay on one thread. HTTP requests can
         # arrive on many threads, so keep the browser mirror renderer here.
@@ -188,9 +190,13 @@ class McRtcBackend:
         state["frame_error"] = mirror.get("frame_error")
         return state
 
-    def frame(self, *, base_axes: bool = False) -> bytes | None:
+    def frame(self, *, base_axes: bool = False, show_camera: bool = False) -> bytes | None:
         self._sync_view()
-        return self._view.frame(base_axes=base_axes)
+        return self._view.frame(base_axes=base_axes, show_camera=show_camera)
+
+    def detection_frame(self):
+        self._sync_view()
+        return self._view.detection_frame()
 
     def sensor_frame(self, view: str) -> bytes | None:
         self._sync_view()
@@ -456,7 +462,8 @@ class McRtcBackend:
                 "the mode change would require an explicit home boundary"
             )
 
-    def execute_sequence(self, sequence: dict[str, Any], repository: Any, cancel_event: threading.Event) -> None:
+    def execute_sequence(self, sequence: dict[str, Any], repository: Any, cancel_event: threading.Event,
+                         *, before_step=None) -> None:
         steps = sequence.get("steps") or [
             {"type": "action", "action_id": action_id}
             for action_id in sequence.get("action_ids", [])
@@ -472,8 +479,9 @@ class McRtcBackend:
             motion_actions.append(action)
         self._validate_sequence_actions(motion_actions)
 
-        for step, action in resolved_steps:
-            if cancel_event.is_set():
+        for index, (step, action) in enumerate(resolved_steps, start=1):
+            label = f"Wait {float(step['seconds']):g} s" if action is None else action["name"]
+            if (before_step and not before_step(index, label)) or cancel_event.is_set():
                 self.stop()
                 return
             if step.get("type") == "delay":

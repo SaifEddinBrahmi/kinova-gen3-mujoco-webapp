@@ -6,12 +6,11 @@ ROOT="$(cd "${APP}/../.." && pwd)"
 
 BACKEND="${KINOVA_SIM_BACKEND:-kinematic}"
 MODE="${KINOVA_SIM_MODE:-s2}"
+ROLE="${KINOVA_SIM_ROLE:-student}"
 HOST="${KINOVA_SIM_HOST:-127.0.0.1}"
-PORT="${KINOVA_SIM_PORT:-8090}"
+PORT="${KINOVA_SIM_PORT:-}"
 EXTERNAL_MC_RTC="${KINOVA_MC_RTC_EXTERNAL:-0}"
 INSTANCE="${KINOVA_SIM_INSTANCE:-}"
-PORT_EXPLICIT=0
-[[ -n "${KINOVA_SIM_PORT:-}" ]] && PORT_EXPLICIT=1
 
 usage() {
   cat <<'EOF'
@@ -20,13 +19,16 @@ Usage: run.sh [options]
 Options:
   --backend NAME           kinematic (default) or mc_rtc
   --mode MODE              s1 or s2 (default: s2)
+  --role ROLE              student (default) or instructor (saved demos and S2 auto capture)
   --host HOST              web server host (default: 127.0.0.1)
-  --port PORT              web server port (default: 8090)
-  --instance NAME          isolated kinematic instance, e.g. student01
+  --port PORT              default: 8101 for students, 8090 for instructors
+  --instance NAME          use a named kinematic workspace instead of the role default
   --external-mc-rtc       connect to an already-running mc_mujoco process
   -h, --help               show this help
 
 Examples:
+  ./simulation/kinova_webapp/run.sh --mode s2 --role student
+  ./simulation/kinova_webapp/run.sh --mode s2 --role instructor
   ./simulation/kinova_webapp/run.sh --backend kinematic --mode s1
   ./simulation/kinova_webapp/run.sh --backend kinematic --mode s1 \
     --instance student01 --host 0.0.0.0
@@ -83,6 +85,11 @@ while [[ $# -gt 0 ]]; do
       MODE="$2"
       shift 2
       ;;
+    --role)
+      [[ $# -ge 2 ]] || { printf '%s\n' '--role requires a value' >&2; exit 2; }
+      ROLE="$2"
+      shift 2
+      ;;
     --host)
       [[ $# -ge 2 ]] || { printf '%s\n' '--host requires a value' >&2; exit 2; }
       HOST="$2"
@@ -91,7 +98,6 @@ while [[ $# -gt 0 ]]; do
     --port)
       [[ $# -ge 2 ]] || { printf '%s\n' '--port requires a value' >&2; exit 2; }
       PORT="$2"
-      PORT_EXPLICIT=1
       shift 2
       ;;
     --instance)
@@ -115,6 +121,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$ROLE" != "student" && "$ROLE" != "instructor" ]]; then
+  printf 'Unknown role: %s (use student or instructor)\n' "$ROLE" >&2
+  exit 2
+fi
+
 if [[ -n "$INSTANCE" ]]; then
   if [[ "$BACKEND" != "kinematic" ]]; then
     printf '%s\n' '--instance is supported only with the kinematic backend.' >&2
@@ -125,7 +136,7 @@ if [[ -n "$INSTANCE" ]]; then
     printf '%s\n' 'Use letters, numbers, hyphens, or underscores (maximum 32 characters).' >&2
     exit 2
   fi
-  if [[ "$PORT_EXPLICIT" == "0" ]]; then
+  if [[ -z "$PORT" ]]; then
     suffix="${INSTANCE##*[!0-9]}"
     if [[ -z "$suffix" || "$suffix" == "$INSTANCE" ]]; then
       printf 'Instance name must end with a number when --port is omitted: %s\n' "$INSTANCE" >&2
@@ -139,6 +150,10 @@ if [[ -n "$INSTANCE" ]]; then
     fi
     PORT=$((base_port + student_number))
   fi
+fi
+
+if [[ -z "$PORT" ]]; then
+  if [[ "$ROLE" == "instructor" ]]; then PORT=8090; else PORT=8101; fi
 fi
 
 if [[ "$BACKEND" == "kinematic" ]] && pgrep -f '(^|/)(mc_kortex|mc_mujoco)( |$)' >/dev/null; then
@@ -209,7 +224,7 @@ if [[ "$MODE" != "s1" && "$MODE" != "s2" ]]; then
   exit 2
 fi
 
-SERVER_ARGS=("${APP}/app/server.py" --backend "$BACKEND" --mode "$MODE" --host "$HOST" --port "$PORT")
+SERVER_ARGS=("${APP}/app/server.py" --backend "$BACKEND" --mode "$MODE" --role "$ROLE" --host "$HOST" --port "$PORT")
 if [[ -n "$INSTANCE" ]]; then
   INSTANCE_DATA_DIR="${KINOVA_SIM_INSTANCE_DIR:-${APP}/var/instances}"
   mkdir -p "$INSTANCE_DATA_DIR"
@@ -223,9 +238,9 @@ fi
 if [[ "$HOST" == "0.0.0.0" ]]; then
   DISPLAY_HOST="$(student_host)"
   if [[ -n "$DISPLAY_HOST" ]]; then
-    printf 'Student URL: http://%s:%s/\n' "$DISPLAY_HOST" "$PORT"
+    printf '%s URL: http://%s:%s/\n' "${ROLE^}" "$DISPLAY_HOST" "$PORT"
   else
-    printf 'Student URL unavailable. Set KINOVA_SIM_PUBLIC_HOST to the classroom address.\n' >&2
+    printf '%s URL unavailable. Set KINOVA_SIM_PUBLIC_HOST to the classroom address.\n' "${ROLE^}" >&2
   fi
 elif [[ -n "$INSTANCE" ]]; then
   printf 'URL: http://%s:%s/\n' "$HOST" "$PORT"

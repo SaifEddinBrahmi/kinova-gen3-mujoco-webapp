@@ -18,6 +18,8 @@ const appState = {
   baseAxesEnabled: false,
   charucoOverlay: false,
   sequenceSteps: [],
+  editingStep: null,
+  editingDelay: null,
   editingActionId: null,
   editingAction: null,
   actionEditBaseline: null,
@@ -31,12 +33,13 @@ const appState = {
   lastSequenceSignature: "",
   jointDial: { index: null, value: 0, dragging: false },
   visionTarget: null,
-  visionActionIds: [],
-  visionPrepared: false,
-  visionSequenceCompleted: false,
-  visionCompletedSequenceId: null,
+  visionSequence: null,
+  frozenFrame: null,
+  graspScene: null,
   visionSubmitted: false,
   visionMessage: null,
+  advancedLab: false,
+  labOverlay: false,
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -179,6 +182,28 @@ function motionIsRunning() {
   return Boolean(appState.robot.sequence?.running);
 }
 
+function syncProgramLocks() {
+  const running = motionIsRunning();
+  for (const form of [$("#action-form"), $("#sequence-form")]) {
+    form.inert = running || form.dataset.saving === "true";
+  }
+  // There is one shared action editor. Keep an in-progress step edit
+  // intact even if the student visits the Actions library.
+  for (const button of [$("#action-add-button"), $("#action-import-button")]) {
+    button.disabled = running || !!appState.editingStep;
+  }
+}
+
+function sequenceStepText(sequence) {
+  if (!sequence.current_step) return "Sequence";
+  const label = sequence.step_label ? " · " + sequence.step_label : "";
+  return "Step " + sequence.current_step + "/" + sequence.total_steps + label;
+}
+
+function sequenceFailure(sequence) {
+  return sequenceStepText(sequence) + " failed: " + (sequence.error || "The controller rejected the command");
+}
+
 function updateMotionStatus() {
   const sequence = appState.robot.sequence || {};
   const controllerStatus = String(appState.robot.controller_status || "");
@@ -189,7 +214,10 @@ function updateMotionStatus() {
   let detail = appState.robot.backend === "mc_rtc" ? "QP controller ready" : "Waiting for a command";
   let appearance = "ready";
 
-  if (sequence.running) {
+  if (sequence.running && sequence.status === "waiting") {
+    title = "Waiting for Next step";
+    detail = sequenceStepText(sequence);
+  } else if (sequence.running) {
     title = sequence.name || "Sequence running";
     const progress = sequence.total_steps
       ? `Step ${Math.max(1, Number(sequence.current_step || 1))}/${sequence.total_steps}${sequence.step_label ? " · " + sequence.step_label : ""}`
@@ -199,7 +227,7 @@ function updateMotionStatus() {
       : progress;
     appearance = "running";
   } else if (sequence.status === "failed") {
-    title = "Sequence failed";
+    title = sequenceStepText(sequence) + " failed";
     detail = sequence.error || "The controller rejected the command";
     appearance = "failed";
   } else if (sequence.status === "completed") {
@@ -278,7 +306,7 @@ function applyMode() {
   });
   $("#workspace-layout")?.classList.toggle(
     "code-lab-active",
-    activeTab?.dataset.tab === "code-lab",
+    activeTab?.dataset.tab === "code-lab" && appState.advancedLab && !codeLabFinalStageSelected,
   );
   updateBaseAxesControls();
 }
@@ -295,7 +323,7 @@ function renderRobotState() {
   if (mcRtcView) mcRtcView.hidden = true;
   if (liveFrame) liveFrame.hidden = false;
   const sequence = appState.robot.sequence || {};
-  const rawState = sequence.running
+  const rawState = sequence.status === "waiting" ? "WAITING FOR NEXT STEP" : sequence.running
     ? "SEQUENCE RUNNING"
     : sequence.status === "failed"
       ? "SEQUENCE FAILED"
@@ -308,6 +336,7 @@ function renderRobotState() {
   $$("[data-manual-motion]").forEach((control) => {
     control.disabled = motionIsRunning() || control.dataset.pending === "true";
   });
+  syncProgramLocks();
   syncMotionSpeed();
   if (motionIsRunning() && $("#joint-dial-dialog").open) {
     $("#joint-dial-dialog").close();
@@ -339,19 +368,12 @@ function renderRobotState() {
     }
   });
   const gripper = appState.robot.gripper_position ?? appState.robot.gripper;
-  $("#gripper-summary").textContent = gripper == null ? "--" : formatNumber(gripper, 2);
-  $("#gripper-state").textContent = gripper == null
-    ? "Current --"
-    : `Current ${formatNumber(gripper, 2)}${appState.robot.object_grasped ? " · Object secured" : ""}`;
-  const gripperInput = $("#gripper-input");
+  const current = gripper == null ? "—" : `${Math.round(gripper * 100)}%`;
+  $("#gripper-summary").textContent = current;
+  $("#gripper-state").textContent = `Current: ${current}${appState.robot.object_grasped ? " · Object secured" : ""}`;
   if ($("#action-form").hidden) {
-    gripperInput.value = formatNumber(appState.robot.gripper_target ?? gripper, 2);
+    setGripperPercent(Math.round((appState.robot.gripper_target ?? gripper ?? 0) * 100));
   }
-  const gripperSlider = $("#gripper-slider");
-  if ($("#action-form").hidden) {
-    gripperSlider.value = String(readNumber(appState.robot.gripper_target ?? gripper, 0));
-  }
-  updateGripperPercent();
   const object = appState.robot.object || {};
   const objectToggle = $("#object-toggle");
   objectToggle.textContent = object.enabled === true ? "Deactivate object" : "Activate object";
@@ -374,6 +396,12 @@ function renderRobotState() {
   updateMotionStatus();
   appState.calibration = appState.robot.calibration || appState.calibration || {};
   renderCalibration();
+  if (appState.frozenFrame && appState.frozenFrame.info.calibration_source !== appState.calibration.active_source) {
+    resumeVision();
+  }
+  renderRobotMeasurements(appState.frozenFrame?.info || appState.perception);
+  renderGraspPose();
+  syncVisionLab();
   updateVisionChallengeState();
   if (appState.lastBackend !== appState.robot.backend) {
     appState.lastBackend = appState.robot.backend;
@@ -389,19 +417,22 @@ async function refreshState({ silent = true } = {}) {
     const state = (await api("/api/state")) || {};
     if (request < latestState) return;
     latestState = request;
+    const previousSource = appState.robot.calibration?.active_source;
     appState.robot = state;
     const sequence = appState.robot.sequence || {};
     const sequenceSignature = JSON.stringify([
       sequence.id, sequence.status, sequence.running, sequence.current_step, sequence.total_steps,
+      sequence.step_label, sequence.step_token, sequence.error,
     ]);
-    if (sequence.status === "running") {
+    if (sequence.running) {
       appState.lastSequenceNotice = null;
     } else if (sequence.status === "failed" && sequence.error
-               && appState.lastSequenceNotice !== sequence.error) {
-      appState.lastSequenceNotice = sequence.error;
-      toast(`Sequence failed: ${sequence.error}`, "error");
+               && appState.lastSequenceNotice !== sequenceSignature) {
+      appState.lastSequenceNotice = sequenceSignature;
+      toast(sequenceFailure(sequence), "error");
     }
     renderRobotState();
+    if (previousSource !== state.calibration?.active_source) refreshCodeLabCalibration();
     if (sequenceSignature !== appState.lastSequenceSignature) {
       appState.lastSequenceSignature = sequenceSignature;
       renderActions();
@@ -429,14 +460,23 @@ function buildJogControls() {
       <button class="button secondary step-button dial-button" type="button" aria-label="Open circular editor for joint ${index + 1}" title="Circular joint editor" data-joint-dial="${index}">↻</button>
     </div>`).join("");
 
-  const axes = [["X", "x"], ["Y", "y"], ["Z", "z"], ["Roll", "roll"], ["Pitch", "pitch"], ["Yaw", "yaw"]];
-  $("#cartesian-list").innerHTML = axes.map(([label, axis]) => `
-    <div class="axis-row">
-      <span class="axis-label">${label}</span>
-      <label class="pose-value"><span class="sr-only">${label} target</span><input type="number" step="any" data-axis-input="${axis}" aria-label="${label} target"><span>${["x", "y", "z"].includes(axis) ? "mm" : "°"}</span></label>
-      <button class="button secondary step-button" type="button" aria-label="Decrease ${label}" data-axis="${axis}" data-direction="-1">−</button>
-      <button class="button secondary step-button" type="button" aria-label="Increase ${label}" data-axis="${axis}" data-direction="1">+</button>
-    </div>`).join("");
+  const groups = [
+    { title: "Position (mm)", axes: ["X", "Y", "Z"] },
+    { title: "Orientation (°)", axes: ["Roll", "Pitch", "Yaw"] },
+  ];
+  $("#cartesian-list").innerHTML = groups.map(({ title, axes }) => `
+    <fieldset class="pose-group">
+      <legend>${title}</legend>
+      ${axes.map((label) => {
+        const axis = label.toLowerCase();
+        return `<div class="axis-row">
+          <label class="axis-label" for="pose-${axis}">${label}</label>
+          <div class="pose-value"><input id="pose-${axis}" type="number" step="any" data-axis-input="${axis}" aria-label="${label} target"></div>
+          <button class="button secondary step-button" type="button" aria-label="Decrease ${label}" data-axis="${axis}" data-direction="-1">−</button>
+          <button class="button secondary step-button" type="button" aria-label="Increase ${label}" data-axis="${axis}" data-direction="1">+</button>
+        </div>`;
+      }).join("")}
+    </fieldset>`).join("");
 }
 
 const LAYOUT_STORAGE_KEY = "kinova-webapp-layout";
@@ -537,14 +577,27 @@ function setupTabs() {
     });
     $("#workspace-layout")?.classList.toggle(
       "code-lab-active",
-      tab.dataset.tab === "code-lab",
+      tab.dataset.tab === "code-lab" && appState.advancedLab && !codeLabFinalStageSelected,
     );
     updateBaseAxesControls();
   };
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => {
+      if (appState.mode === "s1" && tab.dataset.mode === "s2") return;
+      const previous = $(".tab.active")?.dataset.tab;
+      if (previous === "code-lab" && tab.dataset.tab !== previous) leaveVisionLab();
+      if (previous === "vision" && tab.dataset.tab !== previous) resumeVision();
+      if (previous === "calibration" && tab.dataset.tab !== previous) leaveCalibration();
       activate(tab);
+      if (["actions", "sequences"].includes(tab.dataset.tab)) setCameraView("workspace");
+      else if (appState.cameraView === "workspace") appState.refreshFrame?.();
+      if (tab.dataset.tab === "vision") {
+        setCameraView("detection");
+        renderGraspPose();
+      }
+      if (tab.dataset.tab === "code-lab") openVisionLab();
       if (tab.dataset.tab === "calibration") {
+        $(".tab-panels").scrollTop = 0;
         appState.charucoOverlay = false;
         setCameraView("rgb");
         api("/api/calibration/start", { method: "POST" })
@@ -570,24 +623,11 @@ function setupTabs() {
       const nextTab = visibleTabs[nextIndex];
       if (!nextTab) return;
       nextTab.focus();
-      activate(nextTab);
+      nextTab.click();
     });
   });
-  const requested = window.location.hash.replace(/^#/, "");
-  const initial = tabs.find((tab) => tab.dataset.tab === requested);
-  if (initial) {
-    activate(initial);
-    if (initial.dataset.tab === "calibration") {
-      appState.charucoOverlay = false;
-      setCameraView("rgb");
-      api("/api/calibration/start", { method: "POST" })
-        .then((value) => {
-          appState.calibration = value;
-          renderCalibration();
-        })
-        .catch((error) => toast(error.message || "Unable to start calibration view", "error"));
-    }
-  }
+  const initial = tabs.find((tab) => tab.dataset.tab === window.location.hash.slice(1));
+  if (initial && !initial.hidden) initial.click();
 }
 
 const cameraViews = {
@@ -599,7 +639,7 @@ const cameraViews = {
   },
   rgb: {
     title: "D435 live view",
-    subtitle: "RGB perception from the calibrated eye-to-hand camera",
+    subtitle: "Colour image",
     endpoint: "/api/perception/rgb.jpg",
     alt: "RGB image from the virtual perception camera",
   },
@@ -611,15 +651,15 @@ const cameraViews = {
   },
   mask: {
     title: "Object mask",
-    subtitle: "OpenCV HSV segmentation result",
+    subtitle: "White: selected pixels · Black: background",
     endpoint: "/api/perception/mask.png",
     alt: "Binary OpenCV segmentation mask",
   },
   detection: {
     title: "Object detection",
-    subtitle: "Contour, image centre and measured depth",
-    endpoint: "/api/perception/detection.jpg",
-    alt: "Detected teaching object with its pixel centre and depth",
+    subtitle: "Choose which markings to show",
+    endpoint: "/api/perception/detection.json",
+    alt: "Teaching object with optional detection markings",
   },
 };
 
@@ -632,11 +672,37 @@ function updateBaseAxesControls() {
   $("#base-axes-controls").hidden = appState.cameraView !== "workspace";
   $("#base-axes-toggle").checked = visible;
   $("#base-axes-key").hidden = !visible;
+  $("#trajectory-control").hidden = !visionPreviewVisible();
+}
+
+function visionWorkspaceActive() {
+  if (!appState.visionTarget || appState.mode !== "s2" || appState.cameraView !== "workspace") return false;
+  const sequence = appState.robot.sequence;
+  if (sequence?.running && sequence.id !== appState.visionSequence?.id) return false;
+  const tab = $(".tab.active")?.dataset.tab;
+  return (tab === "code-lab" && !$("#vision-challenge").hidden) ||
+    (tab === "sequences" && Boolean(appState.visionSequence));
+}
+
+function visionPreviewVisible() {
+  return visionWorkspaceActive() && appState.robot.vision_preview_id === appState.visionTarget.id &&
+    !appState.robot.sequence?.running;
 }
 
 function cameraEndpoint() {
+  if (appState.mode === "s2" && appState.cameraView === "workspace") {
+    if (appState.labOverlay) return shouldShowBaseAxes() ? "/api/frame/lab-axes.jpg" : "/api/frame/lab.jpg";
+    if (visionWorkspaceActive()) {
+      const view = visionPreviewVisible() && $("#trajectory-toggle").checked ? "trajectory" : "poses";
+      return "/api/frame/" + view + (shouldShowBaseAxes() ? "-axes.jpg" : ".jpg");
+    }
+    return shouldShowBaseAxes() ? "/api/frame/camera-axes.jpg" : "/api/frame/camera.jpg";
+  }
   if (appState.cameraView === "rgb" && appState.charucoOverlay) {
     return "/api/calibration/overlay.jpg";
+  }
+  if (appState.cameraView === "rgb" && appState.calibration.target_preview && $(".tab.active")?.dataset.tab === "calibration") {
+    return "/api/calibration/target.jpg";
   }
   if (shouldShowBaseAxes()) return "/api/frame/axes.jpg";
   return cameraViews[appState.cameraView].endpoint;
@@ -646,6 +712,10 @@ function setCameraView(view) {
   if (!cameraViews[view]) return;
   if (appState.mode === "s1" && view !== "workspace") view = "workspace";
   appState.cameraView = view;
+  $("#detection-controls").hidden = view !== "detection";
+  if (view !== "detection") $("#detection-overlay").setAttribute("hidden", "");
+  if (view === "workspace" && appState.frozenFrame) resumeVision();
+  $("#depth-scale").hidden = view !== "depth";
   updateBaseAxesControls();
   const details = cameraViews[view];
   $("#camera-title").textContent = details.title;
@@ -670,7 +740,7 @@ function setCameraView(view) {
     button.setAttribute("aria-pressed", String(active));
   });
   const overlayControls = $("#rgb-overlay-controls");
-  if (overlayControls) overlayControls.hidden = view !== "rgb";
+  if (overlayControls) overlayControls.hidden = view !== "rgb" || Boolean(appState.frozenFrame) || $("#panel-calibration").hidden;
   const overlayToggle = $("#rgb-charuco-toggle");
   if (overlayToggle) overlayToggle.checked = view === "rgb" && appState.charucoOverlay;
   const summary = $("#rgb-charuco-summary");
@@ -685,41 +755,91 @@ function workspaceFramePeriod() {
     (appState.robot.backend === "mc_rtc" && appState.robot.connected) ? 55 : 250;
 }
 
+function renderDetectionOverlay(info) {
+  const overlay = $("#detection-overlay");
+  const visible = info?.detected && info.bounding_box && info.pixel && info.contour?.length;
+  overlay.toggleAttribute("hidden", !visible);
+  if (!visible) return;
+  // Match the sensor's pixel coordinates and the image's object-fit: contain.
+  overlay.setAttribute("viewBox", `0 0 ${info.image_size.width} ${info.image_size.height}`);
+  const box = $("#detection-box");
+  for (const key of ["x", "y", "width", "height"]) {
+    box.setAttribute(key, info.bounding_box[key]);
+  }
+  $("#detection-contour").setAttribute("points", info.contour.map(point => point.join(",")).join(" "));
+  $("#detection-centroid").setAttribute("transform", `translate(${info.pixel.u} ${info.pixel.v})`);
+}
+
 function setupCamera() {
   const image = $("#live-frame");
   const frame = $("#camera-frame");
   const error = $("#camera-error");
-  let pending = false, timer, started, dirty = false;
-  const refresh = () => {
+  let pending = null, timer, dirty = false;
+  const finished = (failed) => {
+    const request = pending;
+    if (!request) return;
+    pending = null;
+    const current = request.view === appState.cameraView && request.frozen === appState.frozenFrame;
+    if (current) {
+      error.hidden = !failed;
+      if (failed) {
+        error.textContent = request.view === "workspace"
+          ? "Workspace render unavailable" : "Virtual sensor output unavailable";
+      }
+      if (request.view === "detection") {
+        const info = failed ? null : request.info;
+        renderDetectionOverlay(info);
+        if (!request.frozen) {
+          appState.perception = info || {};
+          renderPerception();
+        }
+      }
+      if (request.frozen && !dirty) return;
+    }
+    const period = failed ? 500 : workspaceFramePeriod();
+    timer = window.setTimeout(refresh, dirty || !current ? 0 : Math.max(0, period - (performance.now() - request.started)));
+  };
+  const refresh = async () => {
     window.clearTimeout(timer);
     if (pending) { dirty = true; return; }
     dirty = false;
-    pending = true;
-    started = performance.now();
-    image.src = `${cameraEndpoint()}?t=${Date.now()}`;
+    const view = appState.cameraView;
+    const frozen = appState.frozenFrame;
+    const request = {view, frozen, started:performance.now()};
+    pending = request;
+    let url = `${cameraEndpoint()}?t=${Date.now()}`;
+    if (view === "detection") {
+      // The image and its geometry must come from the same observation.
+      // Overlay switches never request a new frame or modify the detector.
+      try {
+        const sample = frozen || await api(url);
+        if (view !== appState.cameraView || frozen !== appState.frozenFrame) return finished(false);
+        request.info = sample.info;
+        url = "data:image/jpeg;base64," + (frozen ? sample.frames.rgb : sample.rgb);
+      } catch {
+        return finished(true);
+      }
+    } else if (frozen?.frames[view]) {
+      url = "data:image/" + (view === "mask" ? "png" : "jpeg") + ";base64," + frozen.frames[view];
+    }
+    if (image.src === url && image.complete && image.naturalWidth) return finished(false);
+    image.src = url;
   };
   appState.refreshFrame = refresh;
-  const finished = (failed) => {
-    pending = false;
-    const period = failed ? 500 : workspaceFramePeriod();
-    timer = window.setTimeout(refresh, dirty ? 0 : Math.max(0, period - (performance.now() - started)));
-  };
+  $("#trajectory-toggle").addEventListener("change", refresh);
   $("#base-axes-toggle").addEventListener("change", (event) => {
     appState.baseAxesEnabled = event.target.checked;
     updateBaseAxesControls();
     refresh();
   });
-  image.addEventListener("load", () => {
-    error.hidden = true;
-    finished(false);
-  });
-  image.addEventListener("error", () => {
-    error.textContent = appState.cameraView === "workspace"
-      ? "Workspace render unavailable"
-      : "Virtual sensor output unavailable";
-    error.hidden = false;
-    finished(true);
-  });
+  for (const input of $$("#detection-controls input")) {
+    const layer = document.getElementById(input.getAttribute("aria-controls"));
+    const sync = () => layer.toggleAttribute("hidden", !input.checked);
+    input.addEventListener("change", sync);
+    sync();
+  }
+  image.addEventListener("load", () => finished(false));
+  image.addEventListener("error", () => finished(true));
   $$("[data-camera-view]").forEach((button) => {
     button.addEventListener("click", () => setCameraView(button.dataset.cameraView));
   });
@@ -852,41 +972,39 @@ function setupCamera() {
 }
 
 function renderPerception() {
-  const perception = appState.perception || {};
+  const perception = appState.frozenFrame?.info || appState.perception || {};
+  renderGraspPose();
+  renderRobotMeasurements(perception);
   const detected = Boolean(perception.detected);
   const ready = Boolean(perception.ready);
   const status = $("#vision-status");
-  status.className = `vision-status ${detected ? "detected" : ready ? "missing" : "waiting"}`;
-  status.innerHTML = `<span class="status-dot ${detected ? "running" : ready ? "paused" : "error"}" aria-hidden="true"></span>${detected ? "Detected" : ready ? "Not detected" : "Unavailable"}`;
+  status.hidden = !appState.robot.object?.enabled;
+  const label = detected ? "Detected" : ready ? "Not detected" : "Unavailable";
+  if (status.textContent !== label) {
+    status.className = `vision-status ${detected ? "detected" : ready ? "missing" : "waiting"}`;
+    status.innerHTML = `<span class="status-dot ${detected ? "running" : ready ? "paused" : "error"}" aria-hidden="true"></span>${label}`;
+  }
 
   const pixel = perception.pixel || {};
   const cameraPoint = perception.camera_point_m || [];
-  const basePoint = perception.base_point_m || [];
   const intrinsics = perception.intrinsics || {};
-  $("#vision-pixel-u").textContent = detected ? formatNumber(pixel.u, 0) : "--";
-  $("#vision-pixel-v").textContent = detected ? formatNumber(pixel.v, 0) : "--";
+  $("#vision-pixel-u").textContent = detected ? `${formatNumber(pixel.u, 0)} px` : "-- px";
+  $("#vision-pixel-v").textContent = detected ? `${formatNumber(pixel.v, 0)} px` : "-- px";
   $("#vision-depth").textContent = detected ? `${formatNumber(perception.depth_m, 3)} m` : "-- m";
   ["x", "y", "z"].forEach((axis, index) => {
     $(`#vision-camera-${axis}`).textContent = detected ? `${formatNumber(cameraPoint[index], 3)} m` : "-- m";
-    $(`#vision-base-${axis}`).textContent = detected ? `${formatNumber(basePoint[index], 3)} m` : "-- m";
   });
   ["fx", "fy", "cx", "cy"].forEach((key) => {
     $(`#vision-${key}`).textContent = formatNumber(intrinsics[key], 1);
   });
-
-  const form = $("#vision-form");
-  const config = perception.config || {};
-  ["h_min", "h_max", "s_min", "v_min", "min_area"].forEach((key) => {
-    const input = form.elements.namedItem(key);
-    if (input && document.activeElement !== input && config[key] != null) {
-      input.value = String(config[key]);
-    }
-  });
 }
 
 async function refreshPerception({ silent = true } = {}) {
+  if (appState.frozenFrame || appState.mode === "s1" || appState.cameraView === "detection") return;
   try {
-    appState.perception = await api("/api/perception");
+    const info = await api("/api/perception");
+    if (appState.frozenFrame || appState.cameraView === "detection") return;
+    appState.perception = info;
     renderPerception();
   } catch (error) {
     appState.perception = { ready: false, detected: false, error: error.message };
@@ -895,62 +1013,82 @@ async function refreshPerception({ silent = true } = {}) {
   }
 }
 
-function calibrationTranslation(summary) {
-  const values = summary?.translation_mm || [];
-  return values.length === 3 ? values.map((value) => Number(value).toFixed(1)).join(" / ") + " mm" : "--";
-}
-
 function renderCalibration() {
   const state = appState.calibration || {};
   const route = state.route || {};
   const samples = Array.isArray(state.samples) ? state.samples : [];
   const candidate = route.candidate;
-  const status = String(state.status || "ready").replaceAll("_", " ");
+  const complete = samples.length >= route.target;
+  const pending = !!candidate && !state.readiness?.already_captured && !complete;
+  const detectionFailed = pending && state.status === "detection_failed";
+  const captureReady = pending && !detectionFailed && state.readiness?.capture_ready === true;
+  const busy = motionIsRunning() || appState.robot.motion_active || state.status === "moving";
+  const returning = state.home === "returning";
+  const homeProblem = ["blocked", "interrupted"].includes(state.home);
+  const status = {candidate:"Target", captured:"Saved", detection_failed:"Not detected",
+    ready_to_capture:"Ready to capture", validation_failed:"Check result", reference_restored:"Reference active"}[state.status]
+    || String(state.status || "ready").replaceAll("_", " ");
   const badge = $("#calibration-status-badge");
   if (badge) badge.textContent = status.replace(/\b\w/g, (letter) => letter.toUpperCase());
   const count = $("#calibration-sample-count");
-  if (count) count.textContent = `${samples.length} / ${route.total || 18}`;
-  const candidateText = $("#calibration-candidate-text");
-  if (candidateText) {
-    candidateText.textContent = candidate
-      ? `${candidate.label || `Pose ${candidate.number}`} · J1 ${Number(candidate.joints_deg?.[0] || 0).toFixed(1)}° · J2 ${Number(candidate.joints_deg?.[1] || 0).toFixed(1)}°`
-      : "Select the next safe robot pose.";
-  }
+  if (count) count.textContent = `${samples.length} / ${route.target ?? "—"}`;
+  $("#calibration-position").textContent = candidate ? `Pose ${candidate.number} / ${route.total}` : "";
+  if (route.minimum) $("#calibration-requirements").textContent = samples.length < route.minimum
+    ? `At least ${route.minimum} images needed.` : state.estimate ? "Check the result." : "Ready to compute.";
+  renderCaptureReview(state, samples);
+  $("#calibration-candidate-text").textContent = complete ? "All images saved." : route.exhausted
+    ? "Revisit skipped poses." : detectionFailed ? "Try the next pose."
+    : captureReady ? "Target reached." : pending ? "Align with the orange outline." : "Show the orange target.";
   const move = $("#calibration-move");
   const next = $("#calibration-next");
+  const skip = $("#calibration-skip");
   const capture = $("#calibration-capture");
   const captureStatus = $("#calibration-capture-status");
   const compute = $("#calibration-compute");
   const validate = $("#calibration-validate");
   const apply = $("#calibration-apply");
-  if (move) move.disabled = motionIsRunning() || !candidate || state.status === "moving" || move.dataset.pending === "true";
-  if (next) next.disabled = state.status === "moving";
+  const reference = $("#calibration-restore");
+  reference.hidden = state.active_source === "reference";
+  reference.disabled = busy || returning || !!captureDemo || !route.target;
+  move.disabled = busy || !pending || homeProblem;
+  next.hidden = pending;
+  next.textContent = route.exhausted ? "Revisit skipped poses" : "Show next pose";
+  next.disabled = complete || busy || homeProblem;
+  skip.hidden = !pending;
+  skip.disabled = !pending || busy || homeProblem;
   if (capture) {
-    const alreadyCaptured = state.readiness?.already_captured === true;
-    const ready = state.readiness?.capture_ready === true && !alreadyCaptured;
-    capture.disabled = !ready;
-    capture.classList.toggle("ready", ready);
+    capture.disabled = busy || homeProblem || !captureReady;
+    capture.classList.toggle("ready", captureReady);
   }
   if (captureStatus) {
-    captureStatus.textContent = state.status === "moving"
-      ? "Moving... capture is locked until the pose settles."
-      : state.readiness?.already_captured === true
-        ? "Observation already accepted. Show the next pose."
-      : state.readiness?.capture_ready === true
-        ? "Pose and D435 frame are ready. Capture this observation."
-        : state.status === "captured"
-          ? "Observation accepted. Show the next pose."
-          : "Wait for the robot and D435 frame.";
+    captureStatus.textContent = returning ? "Returning home…"
+      : complete || route.exhausted || state.readiness?.already_captured ? "Saved."
+      : detectionFailed ? (captureDemo ? "Checking detection…" : "Not detected. Select Skip pose.")
+      : captureReady ? "Green outline: ready."
+      : "Wait for the green outline.";
   }
-  if (compute) compute.disabled = samples.length < 12;
+  if (compute) compute.disabled = !route.minimum || samples.length < route.minimum || busy || homeProblem;
   if (validate) validate.disabled = !state.estimate;
-  if (apply) apply.disabled = state.validation?.accepted !== true;
+  if (apply) {
+    apply.hidden = !state.validation || state.status === "applied";
+    apply.disabled = state.validation?.accepted !== true;
+  }
+  for (const button of [move, next, skip, capture, compute, validate, apply]) {
+    if (button && (captureDemo || returning || !route.target || button.dataset.pending)) button.disabled = true;
+  }
+  const suggested = detectionFailed ? skip : state.status === "computed" ? validate
+    : complete && !state.estimate ? compute : captureReady ? capture : pending ? move : next;
+  for (const button of [next, skip, move, capture, compute, validate]) {
+    if (!button) continue;
+    const active = button === suggested && !button.disabled;
+    button.classList.toggle("primary", active);
+    button.classList.toggle("secondary", !active);
+  }
   const detectionStatus = $("#calibration-detection-status");
   if (detectionStatus) {
     const detection = state.detection || {};
-    const ready = detection.ready === true;
-    detectionStatus.className = `calibration-detection-status ${ready ? "ready" : "waiting"}`;
-    $("strong", detectionStatus).textContent = ready ? "Ready to capture" : "Camera detection";
+    detectionStatus.className = `calibration-detection-status ${captureReady ? "ready" : "waiting"}`;
+    $("strong", detectionStatus).textContent = captureReady ? "Ready to capture" : "Camera detection";
     $("span:last-child", detectionStatus).textContent = `${Number(detection.markers || 0)} markers · ${Number(detection.corners || 0)} corners detected`;
   }
   const rgbSummary = $("#rgb-charuco-summary");
@@ -960,35 +1098,39 @@ function renderCalibration() {
       ? `${detection.ready === true ? "Ready" : "Waiting"} · ${Number(detection.markers || 0)} markers · ${Number(detection.corners || 0)} corners`
       : "Calibration markers are hidden.";
   }
-  const reference = $("#calibration-reference");
-  const estimate = $("#calibration-estimate");
   const validation = $("#calibration-validation");
-  if (reference) reference.textContent = state.reference ? calibrationTranslation(state.reference) : "--";
-  if (estimate) estimate.textContent = state.estimate ? calibrationTranslation(state.estimate) : "--";
   if (validation) {
     const result = state.validation;
-    validation.textContent = result
-      ? `${result.translation_rms_mm} mm / ${result.rotation_rms_deg}°${result.accepted ? " · accepted" : " · review"}`
-      : "--";
+    validation.hidden = !result;
+    validation.textContent = result ? `Error: ${result.translation_error_mm} mm · ${result.rotation_error_deg}°` : "";
+  }
+  // The step cards cover normal progress. Reserve a separate message for
+  // a decision or a problem that the student needs to act on.
+  let message = "";
+  let level = "warning";
+  if (homeProblem) message = "Return home " + state.home + ". Check the workspace and retry.";
+  else if (state.mode === "virtual" && !route.target) message = "Restart the simulator to load calibration poses.";
+  else if (detectionFailed) {
+    const corners = state.detection?.corners;
+    const minimum = state.board?.minimum_corners;
+    message = corners < minimum ? `${corners} corners detected. At least ${minimum} are needed.`
+      : "The camera cannot locate the board. No image saved.";
+  } else if (state.status === "route_exhausted") {
+    message = samples.length >= route.minimum ? "Compute now or revisit skipped poses." : "Revisit skipped poses to collect more images.";
+  } else if (state.status === "validation_failed") {
+    level = "error";
+    message = "Outside tolerance (2 mm, 0.5°). " + (complete ? "Review the images and reset the exercise." : "Collect more poses.");
+  } else if (state.status === "validated") {
+    level = "success";
+    message = "Calibration accepted. Apply the result to use it in Vision.";
+  } else if (state.status === "applied" || state.status === "reference_restored") {
+    level = "success";
+    message = state.status === "applied" ? "Calibration applied. Open Vision." : "Reference calibration active. Open Vision.";
   }
   const feedback = $("#calibration-feedback");
-  if (feedback) {
-    let title = "Ready";
-    let detail = "Show the first pose to begin.";
-    let level = "";
-    if (state.status === "candidate") detail = "Move to the displayed pose, then capture it.";
-    if (state.status === "moving") { detail = "The robot is moving to the selected calibration pose."; level = "warning"; }
-    if (state.status === "ready_to_capture") detail = "Pose reached and D435 image updated. Capture this observation.";
-    if (state.status === "captured") { detail = "Observation accepted. Continue with the next pose."; level = "success"; }
-    if (state.status === "computed") detail = "Calibration computed. Validate it before applying it.";
-    if (state.status === "validated") { detail = "Calibration passed the simulated holdout check."; level = "success"; }
-    if (state.status === "applied") { detail = "The simulated perception transform is now using the student result."; level = "success"; }
-    if (state.status === "reference_restored") detail = "The reference transform is active again.";
-    if (state.status === "validation_failed") { detail = "The estimate did not pass the holdout check."; level = "error"; }
-    if (samples.length) title = `${samples.length} observation${samples.length === 1 ? "" : "s"} recorded`;
-    feedback.className = `calibration-feedback${level ? ` ${level}` : ""}`;
-    feedback.innerHTML = `<strong>${escapeHtml(title)}</strong><span>${escapeHtml(detail)}</span>`;
-  }
+  feedback.hidden = !message;
+  feedback.className = "calibration-feedback " + level;
+  if (feedback.textContent !== message) feedback.textContent = message;
 }
 
 async function refreshCalibration({ silent = true } = {}) {
@@ -1001,283 +1143,31 @@ async function refreshCalibration({ silent = true } = {}) {
 }
 
 function setupCalibration() {
+  setupReferenceCalibration();
   const actions = {
     "#calibration-reset": ["/api/calibration/reset", "Calibration exercise reset"],
     "#calibration-next": ["/api/calibration/next", "Next calibration pose selected"],
+    "#calibration-skip": ["/api/calibration/skip", "Pose skipped"],
     "#calibration-move": ["/api/calibration/move", "Moving to calibration pose"],
     "#calibration-capture": ["/api/calibration/capture", "Observation captured"],
     "#calibration-compute": ["/api/calibration/compute", "Calibration computed"],
     "#calibration-validate": ["/api/calibration/validate", "Calibration validated"],
     "#calibration-apply": ["/api/calibration/apply", "Simulated calibration applied"],
-    "#calibration-restore": ["/api/calibration/restore", "Reference calibration restored"],
   };
   Object.entries(actions).forEach(([selector, [endpoint, message]]) => {
     const button = $(selector);
     if (!button) return;
     button.addEventListener("click", () => withBusy(button, async () => {
-      appState.calibration = await api(endpoint, { method: "POST" });
+      if (selector === "#calibration-next" || selector === "#calibration-skip") showCalibrationCamera();
+      appState.calibration = await api(endpoint, calibrationRequest(endpoint.split("/").pop()));
       renderCalibration();
+      appState.refreshFrame?.();
       await refreshState();
-      toast(message);
-    }).catch(() => {}));
+      if (selector === "#calibration-validate" && !appState.calibration.validation?.accepted) {
+        toast("Calibration outside tolerance", "error");
+      } else toast(message);
+    }).catch(() => {}).finally(renderCalibration));
   });
-}
-
-function setVisionChallengeMessage(title, detail, level = "") {
-  appState.visionMessage = { title, detail, level };
-  updateVisionChallengeState();
-}
-
-function visionChallengeValue(id, fallback = 0) {
-  return readNumber($(`#${id}`)?.value, fallback);
-}
-
-function visionZoneAsSphere(zone) {
-  const center = vectorFrom(zone, "center");
-  const point = [readNumber(center.x), readNumber(center.y), readNumber(center.z)];
-  if (zone.shape === "sphere") {
-    return { center: point, radius: readNumber(zone.radius), enabled: zone.enabled !== false };
-  }
-  if (zone.shape === "cylinder") {
-    return {
-      center: point,
-      radius: Math.sqrt(readNumber(zone.radius) ** 2 + (readNumber(zone.height) / 2) ** 2),
-      enabled: zone.enabled !== false,
-    };
-  }
-  const size = vectorFrom(zone, "size");
-  return {
-    center: point,
-    radius: 0.5 * Math.sqrt(
-      readNumber(size.x) ** 2 + readNumber(size.y) ** 2 + readNumber(size.z) ** 2,
-    ),
-    enabled: zone.enabled !== false,
-  };
-}
-
-function visionTargetPoints(target) {
-  return [target.grasp, target.pregrasp, target.lift, target.place, target.retreat];
-}
-
-function visionFormatPoint(point) {
-  return point.map((value) => `${(Number(value) * 1000).toFixed(0)} mm`).join(" · ");
-}
-
-function updateVisionChallengeState() {
-  const panel = $("#vision-challenge");
-  if (!panel) return;
-  const completion = window.codeLabGetCompletion?.() || {};
-  const allTasksPassed = [
-    "mask-quality",
-    "centroid",
-    "robust-depth",
-    "deproject",
-    "transform",
-    "safe-target",
-  ].every((taskId) => completion[taskId]);
-  const build = $("#vision-build-target");
-  const prepare = $("#vision-prepare-actions");
-  const submit = $("#vision-submit");
-  const status = $("#vision-challenge-status");
-  const summary = $("#vision-target-summary");
-  const sequence = appState.robot.sequence || {};
-  if (appState.visionPrepared && sequence.status === "completed" && !sequence.running) {
-    appState.visionSequenceCompleted = true;
-    appState.visionCompletedSequenceId = sequence.id || null;
-  }
-  const hasTarget = Boolean(appState.visionTarget);
-  build.disabled = !allTasksPassed;
-  prepare.disabled = !hasTarget;
-  submit.disabled = !hasTarget || !appState.visionPrepared || !appState.visionSequenceCompleted;
-
-  let message;
-  if (!allTasksPassed) {
-    message = { title: "Complete the six coding tasks first", detail: "The final challenge is ready after all six functions pass their tests.", level: "" };
-  } else if (appState.visionSubmitted && appState.visionMessage) {
-    message = appState.visionMessage;
-  } else if (!hasTarget) {
-    message = { title: "Ready for the final challenge", detail: "Pass the six Code Lab functions, then build and qualify a target.", level: "" };
-  } else if (appState.visionSequenceCompleted) {
-    message = { title: "Sequence completed", detail: "The simulated pick-and-place finished. Enter your name and submit the TP.", level: "success" };
-  } else if (!appState.visionPrepared) {
-    message = appState.visionMessage || { title: "Target accepted", detail: "Prepare the pick-and-place actions, then build and run a sequence from the Sequences tab.", level: "success" };
-  } else {
-    message = appState.visionMessage || { title: "Actions prepared", detail: "Open Sequences, add the prepared actions in order, save the sequence, and execute it.", level: "" };
-  }
-  status.className = `vision-challenge-status ${message.level || ""}`.trim();
-  status.innerHTML = `<strong>${escapeHtml(message.title)}</strong><span>${escapeHtml(message.detail)}</span>`;
-  if (hasTarget) {
-    const target = appState.visionTarget;
-    summary.hidden = false;
-    summary.innerHTML = `
-      <div><small>Camera point</small><strong>${visionFormatPoint(target.cameraPoint)}</strong></div>
-      <div><small>Robot-base grasp</small><strong>${visionFormatPoint(target.grasp)}</strong></div>
-      <div><small>Place target</small><strong>${visionFormatPoint(target.place)}</strong></div>
-      <div><small>Qualification</small><strong>${escapeHtml(target.reason || "accepted")}</strong></div>`;
-  } else {
-    summary.hidden = true;
-    summary.innerHTML = "";
-  }
-}
-
-async function buildVisionTarget(button) {
-  if (appState.mode !== "s2") throw new Error("Switch to S2 Vision mode first");
-  if (typeof window.codeLabGetStudentFunctions !== "function") {
-    throw new Error("Code Lab is not ready");
-  }
-  const functions = window.codeLabGetStudentFunctions();
-  const perception = await api("/api/perception");
-  if (!perception.detected) throw new Error("The virtual camera does not currently detect the object");
-  const intrinsics = perception.intrinsics || {};
-  const depth = functions["robust-depth"]([perception.depth_m]);
-  if (!Number.isFinite(depth) || depth <= 0) throw new Error("Your robustDepth function returned an invalid depth");
-  const cameraPoint = functions.deproject(
-    perception.pixel,
-    depth,
-    intrinsics,
-  );
-  if (!Array.isArray(cameraPoint) || cameraPoint.length !== 3 || cameraPoint.some((value) => !Number.isFinite(value))) {
-    throw new Error("Your pixelToCamera function must return three finite values");
-  }
-  const matrix = perception.camera_to_base;
-  if (!Array.isArray(matrix) || matrix.length !== 4) throw new Error("Camera calibration is unavailable");
-  const rotation = matrix.slice(0, 3).map((row) => row.slice(0, 3));
-  const translation = matrix.slice(0, 3).map((row) => row[3]);
-  const surfaceBase = functions["transform"](cameraPoint, rotation, translation);
-  if (!Array.isArray(surfaceBase) || surfaceBase.length !== 3 || surfaceBase.some((value) => !Number.isFinite(value))) {
-    throw new Error("Your cameraToBase function must return three finite values");
-  }
-  const offset = [
-    visionChallengeValue("vision-offset-x") / 1000,
-    visionChallengeValue("vision-offset-y") / 1000,
-    visionChallengeValue("vision-offset-z") / 1000,
-  ];
-  const destination = [
-    visionChallengeValue("vision-place-x") / 1000,
-    visionChallengeValue("vision-place-y") / 1000,
-    visionChallengeValue("vision-place-z") / 1000,
-  ];
-  const add = (a, b) => a.map((value, index) => value + b[index]);
-  const grasp = add(surfaceBase, offset);
-  const pregrasp = add(grasp, [0, 0, 0.12]);
-  const lift = add(grasp, [0, 0, 0.12]);
-  const place = add(grasp, destination);
-  const retreat = add(place, [0, 0, 0.12]);
-  const zones = appState.zones.filter((zone) => zone.enabled !== false).map(visionZoneAsSphere);
-  const workspace = { min: [0.3, -0.4, 0.05], max: [0.8, 0.4, 0.8] };
-  const qualifications = visionTargetPoints({ grasp, pregrasp, lift, place, retreat }).map((point) =>
-    functions["safe-target"](point, workspace, zones)
-  );
-  const failed = qualifications.find((result) => !result?.accepted);
-  if (failed) throw new Error(`Target rejected: ${failed.reason || "qualification failed"}`);
-  appState.visionTarget = {
-    cameraPoint,
-    surfaceBase,
-    grasp,
-    pregrasp,
-    lift,
-    place,
-    retreat,
-    quaternion: [0.5, 0.5, 0.5, 0.5],
-    reason: "accepted",
-    perception: { pixel: perception.pixel, depth_m: perception.depth_m },
-  };
-  appState.visionPrepared = false;
-  appState.visionSequenceCompleted = false;
-  appState.visionCompletedSequenceId = null;
-  appState.visionSubmitted = false;
-  setVisionChallengeMessage("Target accepted", "Prepare the pick-and-place actions, then create the sequence from the Sequences tab.", "success");
-  toast("Vision target qualified");
-}
-
-async function prepareVisionActions(button) {
-  if (!appState.visionTarget) throw new Error("Build and qualify a vision target first");
-  for (const action of appState.actions.filter((item) => item.vision_generated)) {
-    await api(`/api/actions/${encodeURIComponent(action.id)}`, { method: "DELETE" });
-  }
-  const target = appState.visionTarget;
-  const suffix = Date.now().toString().slice(-6);
-  const base = `Vision TP ${suffix}`;
-  const definitions = [
-    { name: `${base} - Pregrasp`, type: "cartesian", position: target.pregrasp, quaternion: target.quaternion, duration: 2.0, smooth: true },
-    { name: `${base} - Open`, type: "gripper", gripper: 0.0, duration: 0.8 },
-    { name: `${base} - Grasp`, type: "cartesian", position: target.grasp, quaternion: target.quaternion, duration: 1.5, smooth: true },
-    { name: `${base} - Close`, type: "gripper", gripper: 0.35, duration: 0.8 },
-    { name: `${base} - Lift`, type: "cartesian", position: target.lift, quaternion: target.quaternion, duration: 1.5, smooth: true },
-    { name: `${base} - Place`, type: "cartesian", position: target.place, quaternion: target.quaternion, duration: 2.0, smooth: true },
-    { name: `${base} - Release`, type: "gripper", gripper: 0.0, duration: 0.8 },
-    { name: `${base} - Retreat`, type: "cartesian", position: target.retreat, quaternion: target.quaternion, duration: 1.5, smooth: true },
-  ];
-  const created = [];
-  for (const definition of definitions) {
-    created.push(await api("/api/actions", {
-      method: "POST",
-      body: { ...definition, vision_generated: true },
-    }));
-  }
-  appState.visionActionIds = created.map((action) => action.id);
-  appState.visionPrepared = true;
-  appState.visionSequenceCompleted = false;
-  appState.visionCompletedSequenceId = null;
-  appState.visionSubmitted = false;
-  await loadActions();
-  setVisionChallengeMessage("Actions prepared", "Open Sequences, add the prepared actions in order, save the sequence, and execute it.");
-  document.querySelector("#tab-sequences")?.click();
-  toast("Eight pick-and-place actions prepared");
-}
-
-async function submitVisionTp(button) {
-  if (!appState.visionTarget || !appState.visionPrepared || !appState.visionSequenceCompleted) {
-    throw new Error("Complete the qualified pick-and-place sequence first");
-  }
-  const student = String($("#vision-student-name")?.value || "").trim();
-  if (!student) throw new Error("Enter your name before submitting");
-  const result = await api("/api/submissions", {
-    method: "POST",
-    body: {
-      student,
-      challenge: "vision-guided-pick-place",
-      completed_tasks: window.codeLabGetCompletion?.() || {},
-      target: appState.visionTarget,
-      action_ids: appState.visionActionIds,
-      sequence_id: appState.visionCompletedSequenceId,
-      sequence_completed: true,
-      backend: appState.robot.backend,
-    },
-  });
-  appState.visionSubmitted = true;
-  setVisionChallengeMessage("TP submitted successfully", result?.message || "The instructor can review the submission on the server.", "success");
-  toast("TP submitted successfully");
-}
-
-function setupCodeLabIntegration() {
-  $("#vision-build-target")?.addEventListener("click", (event) => withBusy(event.currentTarget, () => buildVisionTarget(event.currentTarget)).catch(() => {}));
-  $("#vision-prepare-actions")?.addEventListener("click", (event) => withBusy(event.currentTarget, () => prepareVisionActions(event.currentTarget)).catch(() => {}));
-  $("#vision-submit")?.addEventListener("click", (event) => withBusy(event.currentTarget, () => submitVisionTp(event.currentTarget)).catch(() => {}));
-  updateVisionChallengeState();
-}
-
-function setupVision() {
-  $("#vision-form").addEventListener("submit", (event) => {
-    event.preventDefault();
-    const button = event.submitter;
-    const data = Object.fromEntries(new FormData(event.currentTarget).entries());
-    Object.keys(data).forEach((key) => { data[key] = Number(data[key]); });
-    withBusy(button, async () => {
-      appState.perception = await api("/api/perception/config", { method: "PATCH", body: data });
-      await new Promise((resolve) => window.setTimeout(resolve, 120));
-      await refreshPerception({ silent: false });
-      setCameraView("detection");
-      toast("Segmentation thresholds applied");
-    }).catch(() => {});
-  });
-  $("#vision-reset").addEventListener("click", (event) => withBusy(event.currentTarget, async () => {
-    appState.perception = await api("/api/perception/reset", { method: "POST" });
-    await new Promise((resolve) => window.setTimeout(resolve, 120));
-    await refreshPerception({ silent: false });
-    setCameraView("detection");
-    toast("Segmentation thresholds restored");
-  }).catch(() => {}));
 }
 
 function stepActionDraft(button) {
@@ -1402,17 +1292,9 @@ function quaternionToEulerDegrees(quaternion = [1, 0, 0, 0]) {
 
 function syncMotionSpeed({ force = false, draft = false } = {}) {
   const slider = $("#speed-slider");
-  const { speed_scale: scale, full_scale_speed_estimate_mps: fullSpeed, tcp_speed_mps: measured,
-    envelope_limit_mps: limit } = appState.robot;
+  const { speed_scale: scale, full_scale_speed_estimate_mps: fullSpeed } = appState.robot;
   const available = appState.robot.backend !== "mc_rtc" && Number.isFinite(scale);
   slider.disabled = !available || motionIsRunning() || slider.dataset.pending === "true";
-  const moving = available && Number.isFinite(measured) && measured >= 0.0005;
-  const workspaceReadout = $("#zone-motion-speed");
-  workspaceReadout.hidden = !moving;
-  workspaceReadout.textContent = moving
-    ? `Measured speed: ${formatNumber(measured * 100, 1)} cm/s`
-      + (Number.isFinite(limit) ? ` · Envelope limit: ${formatNumber(limit * 100, 1)} cm/s` : "")
-    : "";
   const useDraft = draft || (!force && (slider.dataset.adjusting === "true" || slider.matches(":active")));
   const percent = available ? (useDraft ? Number(slider.value) : Math.round(scale * 100)) : null;
   if (available && !useDraft) slider.value = String(percent);
@@ -1424,12 +1306,9 @@ function syncMotionSpeed({ force = false, draft = false } = {}) {
     : "Estimated maximum: —";
 }
 
-function updateGripperPercent() {
-  const input = $("#gripper-input");
-  const value = input.valueAsNumber;
-  const percent = Math.round(value * 100);
-  $("#gripper-percent").textContent = Number.isFinite(value) && value >= 0 && value <= 1
-    ? `Closure ${percent}% · Opening ${100-percent}%` : "Closure — · Opening —";
+function setGripperPercent(percent) {
+  $("#gripper-input").value = String(percent);
+  $("#gripper-slider").value = String(percent);
 }
 
 function setupActionDraftControls() {
@@ -1448,19 +1327,15 @@ function setupActionDraftControls() {
     }
   });
   $$("[data-gripper]").forEach((button) => button.addEventListener("click", () => {
-    $("#gripper-input").value = Number(button.dataset.gripper).toFixed(2);
-    $("#gripper-slider").value = button.dataset.gripper;
-    updateGripperPercent();
+    setGripperPercent(button.dataset.gripper);
   }));
-  $("#gripper-input").addEventListener("input", updateGripperPercent);
-  $("#gripper-input").addEventListener("change", (event) => {
+  $("#gripper-input").addEventListener("input", (event) => {
     if (event.target.value !== "" && event.target.validity.valid) {
       $("#gripper-slider").value = event.target.value;
     }
   });
   $("#gripper-slider").addEventListener("input", (event) => {
-    $("#gripper-input").value = Number(event.target.value).toFixed(2);
-    updateGripperPercent();
+    $("#gripper-input").value = event.target.value;
   });
   $("#gripper-input").addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
@@ -1539,6 +1414,33 @@ function actionTypeLabel(action) {
   return "Joint Angles";
 }
 
+function pickPlaceIsAvailable() {
+  return appState.robot.backend === "mc_rtc";
+}
+
+function visibleActions() {
+  return appState.actions.filter(
+    (action) => pickPlaceIsAvailable() || action.type !== "pick_place",
+  );
+}
+
+function syncActionTypeAvailability() {
+  const available = pickPlaceIsAvailable();
+  $$('[data-mc-rtc-only]').forEach((element) => {
+    element.hidden = !available;
+    element.disabled = !available;
+  });
+  if (!available && appState.actionType === "pick_place") {
+    appState.actionType = "all";
+    const filter = $("#action-type-filter");
+    if (filter) filter.value = "all";
+  }
+  const form = $("#action-form");
+  if (!available && form && !form.hidden && form.elements.type.value === "pick_place") {
+    closeActionEditor();
+  }
+}
+
 function actionCompatibility(action) {
   if (action.type === "pick_place" && appState.robot.backend !== "mc_rtc") {
     return { valid: false, detail: "Requires mc_rtc QP mode" };
@@ -1550,26 +1452,21 @@ function actionCard(action) {
   const builtin = action.id === "__home__";
   const motionDisabled = motionIsRunning();
   const compatibility = actionCompatibility(action);
-  const detail = builtin
-    ? "Measured robot home"
-    : action.type === "gripper"
-    ? `Target ${formatNumber(action.gripper, 2)}`
-    : action.type === "pick_place"
-    ? `Close ${formatNumber(action.close, 2)} · Offset ${formatNumber((action.destination_offset || [0, 0, 0])[1] * 1000, 0)} mm Y`
-    : action.type === "cartesian"
-    ? "Cartesian target"
-    : "Seven joint targets";
   const disabled = motionDisabled || !compatibility.valid;
   return `<article class="action-card${disabled ? " motion-disabled" : ""}" data-action-type="${escapeHtml(action.type)}">
     <div class="action-card-icon" aria-hidden="true">${action.type === "cartesian" ? "XYZ" : action.type === "gripper" ? "EE" : action.type === "pick_place" ? "PP" : "∠"}</div>
     <div class="action-card-copy">
-      <span class="action-card-type">${escapeHtml(actionTypeLabel(action))}</span>
       <strong class="action-card-name">${escapeHtml(actionLabel(action))}</strong>
-      <p class="action-card-detail">${compatibility.valid ? detail : escapeHtml(compatibility.detail)}</p>
+      <span class="action-card-type">${escapeHtml(actionTypeLabel(action))}</span>
+      ${compatibility.valid ? "" : `<p class="action-card-detail">${escapeHtml(compatibility.detail)}</p>`}
     </div>
     <button class="action-card-control play" type="button" data-action-execute="${escapeHtml(action.id)}" data-motion-command aria-label="Execute ${escapeHtml(actionLabel(action))}" title="${compatibility.valid ? "Execute" : escapeHtml(compatibility.detail)}" ${disabled ? "disabled" : ""}>▶</button>
-    <button class="action-card-control" type="button" data-action-menu="${escapeHtml(action.id)}" aria-label="Options for ${escapeHtml(actionLabel(action))}" title="More options" ${builtin ? "disabled" : ""}>⋮</button>
-    ${builtin ? "" : `<div class="action-card-menu" data-action-menu-panel="${escapeHtml(action.id)}" hidden><button type="button" data-action-edit="${escapeHtml(action.id)}">Edit action</button><button type="button" data-action-delete="${escapeHtml(action.id)}">Delete action</button></div>`}
+    <button class="action-card-control" type="button" data-action-menu="${escapeHtml(action.id)}" aria-label="Options for ${escapeHtml(actionLabel(action))}" title="More options" ${builtin || motionDisabled || appState.editingStep ? "disabled" : ""}>⋮</button>
+    ${builtin ? "" : `<div class="action-card-menu" data-action-menu-panel="${escapeHtml(action.id)}" hidden>
+      <button type="button" data-action-edit="${escapeHtml(action.id)}">Edit action</button>
+      <button type="button" data-action-copy="${escapeHtml(action.id)}">Copy action</button>
+      <button type="button" data-action-delete="${escapeHtml(action.id)}">Delete action</button>
+    </div>`}
   </article>`;
 }
 
@@ -1646,9 +1543,9 @@ function actionEditorPayload() {
     payload.close = Number.isFinite(saved?.close) && unchanged(form.elements.close_command, close) ? saved.close : close;
   } else {
     const input = $("#gripper-input");
-    const target = draftValue(input);
+    const percent = draftValue(input);
     const saved = appState.editingAction?.gripper;
-    payload.gripper = Number.isFinite(saved) && unchanged(input, target) ? saved : target;
+    payload.gripper = Number.isFinite(saved) && unchanged(input, percent) ? saved : percent / 100;
   }
   return payload;
 }
@@ -1682,12 +1579,14 @@ function renderActions() {
   const list = $("#actions-list");
   const home = HOME_ACTION;
   const query = appState.actionQuery.trim().toLowerCase();
-  const actions = [home, ...appState.actions].filter((action) => {
+  syncActionTypeAvailability();
+  const availableActions = visibleActions();
+  const actions = [home, ...availableActions].filter((action) => {
     const typeMatch = appState.actionType === "all" || action.type === appState.actionType;
     const textMatch = !query || `${actionLabel(action)} ${actionTypeLabel(action)}`.toLowerCase().includes(query);
     return typeMatch && textMatch;
   });
-  $("#actions-count").textContent = String(appState.actions.length + 1);
+  $("#actions-count").textContent = String(availableActions.length + 1);
   list.innerHTML = actions.length
     ? actions.map(actionCard).join("")
     : '<div class="empty-state">No actions match this filter</div>';
@@ -1695,6 +1594,10 @@ function renderActions() {
 }
 
 function openActionEditor(type) {
+  if (type === "pick_place" && !pickPlaceIsAvailable()) {
+    toast("Pick & Place is available only in mc_rtc QP mode", "error");
+    return;
+  }
   const form = $("#action-form");
   appState.editingActionId = null;
   appState.editingAction = null;
@@ -1707,7 +1610,7 @@ function openActionEditor(type) {
   const title = cartesian
     ? "New Pose"
     : gripperOnly
-    ? "New End Effector Action"
+    ? "New End Effector"
     : pickPlace
     ? "New Pick & Place"
     : "New Joint Angles";
@@ -1724,15 +1627,15 @@ function openActionEditor(type) {
       form.elements[name].value = String(value);
     });
   }
-  $("#action-editor-kind").textContent = actionTypeLabel({ type });
+  $("#action-editor-kind").hidden = true;
   $("#action-editor-title").textContent = title;
   $("#action-joint-editor").hidden = type !== "joint";
   $("#action-pose-editor").hidden = !cartesian;
   $("#action-gripper-editor").hidden = !gripperOnly;
   $("#action-pick-place-editor").hidden = !pickPlace;
   $("#action-editor-preview").hidden = pickPlace;
-  $("#actions-library").hidden = true;
-  $("button[type='submit']", form).textContent = "Save action";
+  $("#actions-library").hidden = !appState.editingStep;
+  $("#action-editor-save").textContent = "Save action";
   form.hidden = true;
   renderRobotState();
   form.hidden = false;
@@ -1751,7 +1654,7 @@ function editAction(actionId) {
   const form = $("#action-form");
   form.elements.name.value = action.name || "";
   $("#action-editor-title").textContent = `Edit ${actionTypeLabel(action)}`;
-  $("button[type='submit']", form).textContent = "Save changes";
+  $("#action-editor-save").textContent = "Save changes";
   if (action.type === "joint") {
     $$('[data-joint-input]').forEach((input) => {
       const index = Number(input.dataset.jointInput);
@@ -1787,10 +1690,7 @@ function editAction(actionId) {
     set("open_command", readNumber(action.open, 0), 2);
     set("close_command", readNumber(action.close, 0.35), 2);
   } else {
-    const target = readNumber(action.gripper, 0);
-    $("#gripper-input").value = formatNumber(target, 2);
-    $("#gripper-slider").value = String(target);
-    updateGripperPercent();
+    setGripperPercent(Math.round(readNumber(action.gripper, 0) * 100));
   }
   appState.actionEditBaseline = new Map(
     $$('input[type="number"]', form).map((input) => [input, input.valueAsNumber]),
@@ -1800,14 +1700,31 @@ function editAction(actionId) {
 
 function closeActionEditor() {
   const form = $("#action-form");
+  const step = appState.editingStep;
   form.hidden = true;
   $("#actions-library").hidden = false;
   form.elements.name.value = "";
   appState.editingActionId = null;
   appState.editingAction = null;
   appState.actionEditBaseline = null;
-  $("button[type='submit']", form).textContent = "Save action";
+  $("#action-editor-save").textContent = "Save action";
   $("#action-editor-preview").hidden = false;
+  if (step) {
+    appState.editingStep = null;
+    $("#panel-actions").append(form);
+    $("#step-action-note").hidden = true;
+    $("#action-editor-copy").hidden = true;
+    $("#action-editor-cancel").setAttribute("aria-label", "Back to actions");
+    $("#sequence-form").hidden = false;
+    renderActions();
+    syncProgramLocks();
+    if ($("#panel-sequences").hidden) $("#tab-sequences").click();
+    $(".tab-panels").scrollTop = step.panelTop;
+    $("#sequence-step-list").scrollTop = step.listTop;
+    const edit = $(`[data-edit-step="${CSS.escape(step.key)}"]`);
+    edit?.focus({preventScroll: true});
+    edit?.scrollIntoView({block: "nearest"});
+  }
   updateBaseAxesControls();
 }
 
@@ -1888,8 +1805,8 @@ function setupActionEditor() {
 function renderActionPicker() {
   const picker = $("#sequence-action-picker");
   const actions = appState.robot.backend === "mc_rtc"
-    ? appState.actions
-    : [HOME_ACTION, ...appState.actions];
+    ? visibleActions()
+    : [HOME_ACTION, ...visibleActions()];
   if (!actions.length) {
     picker.innerHTML = '<div class="empty-state">Save an action first</div>';
     renderSequenceSteps();
@@ -1915,6 +1832,51 @@ function findSequenceAction(id) {
   return id === HOME_ACTION.id
     ? HOME_ACTION
     : appState.actions.find((action) => String(action.id) === String(id));
+}
+
+function sequenceSteps(sequence) {
+  return sequence.steps || (sequence.action_ids || sequence.actions || []).map(
+    action_id => ({type: "action", action_id}),
+  );
+}
+
+function actionUseCount(actionId) {
+  const count = steps => steps.filter(step => step.type === "action" && step.action_id === actionId).length;
+  // Count this draft instead of counting both it and its saved version.
+  return appState.sequences.reduce((uses, sequence) =>
+    String(sequence.id) === appState.editingSequenceId ? uses : uses + count(sequenceSteps(sequence)),
+    count(appState.sequenceSteps));
+}
+
+function editSequenceAction(step, index) {
+  const action = findSequenceAction(step.action_id);
+  if (!action || action === HOME_ACTION || !actionCompatibility(action).valid || motionIsRunning()) return;
+  const form = $("#action-form");
+  if (!form.hidden) {
+    toast("Save or cancel the open draft in Actions first.", "error");
+    return;
+  }
+  // Reuse the full editor (including Test motion) without resetting the
+  // sequence form, its unsaved order, or the library's action filters.
+  appState.editingStep = {
+    key: step.key, listTop: $("#sequence-step-list").scrollTop,
+    panelTop: $(".tab-panels").scrollTop,
+  };
+  $("#sequence-form").hidden = true;
+  $("#panel-sequences").append(form);
+  editAction(action.id);
+  const uses = actionUseCount(action.id);
+  const note = $("#step-action-note");
+  note.hidden = false;
+  note.textContent = (uses > 1 ? `Shared action · used in ${uses} steps. ` : "") +
+    "“Update” changes the action everywhere it’s used. “Save as copy” changes only this step in your draft.";
+  $("#action-editor-kind").hidden = false;
+  $("#action-editor-kind").textContent = `Sequence · Step ${index + 1}`;
+  $("#action-editor-cancel").setAttribute("aria-label", "Back to sequence");
+  $("#action-editor-save").textContent = "Update";
+  $("#action-editor-copy").hidden = false;
+  $(".tab-panels").scrollTop = 0;
+  renderActions();
 }
 
 function sequenceCompatibility(steps) {
@@ -1973,22 +1935,49 @@ function renderSequenceSteps() {
     return;
   }
   list.innerHTML = appState.sequenceSteps.map((step, index) => {
+    if (appState.editingDelay?.key === step.key) {
+      return `<div class="sequence-step-item editing-delay">
+        <span class="sequence-step-number">${index + 1}</span>
+        <label><input type="number" data-delay-input min="0.1" max="300" step="any"
+          value="${escapeHtml(appState.editingDelay.value)}" aria-label="Step ${index + 1} delay in seconds" required> s</label>
+        <button class="button primary step-edit" type="button" data-delay-apply>Apply</button>
+        <button class="button secondary step-edit" type="button" data-delay-cancel>Cancel</button>
+      </div>`;
+    }
     const action = step.type === "action"
       ? findSequenceAction(step.action_id)
       : null;
     const label = step.type === "delay"
-      ? `Delay ${formatNumber(step.seconds, 1)} s`
+      ? `Delay ${step.seconds} s`
       : action ? actionLabel(action) : "Missing action";
     const detail = step.type === "delay" ? "Wait" : action ? actionTypeLabel(action) : "Action";
+    const editable = step.type === "delay" || (action && action !== HOME_ACTION && actionCompatibility(action).valid);
     return `<div class="sequence-step-item">
       <span class="sequence-step-number">${index + 1}</span>
       <div><strong>${escapeHtml(label)}</strong><span>${escapeHtml(detail)}</span></div>
+      ${editable ? `<button class="button secondary step-edit" type="button" data-edit-step="${escapeHtml(step.key)}"
+        aria-label="Edit step ${index + 1}: ${escapeHtml(label)}" ${motionIsRunning() || appState.editingDelay ? "disabled" : ""}>Edit</button>` : '<span aria-hidden="true"></span>'}
       <button class="button secondary picker-order" type="button" data-sequence-step="${escapeHtml(step.key)}" data-step-direction="-1" aria-label="Move step up" ${index === 0 ? "disabled" : ""}>↑</button>
       <button class="button secondary picker-order" type="button" data-sequence-step="${escapeHtml(step.key)}" data-step-direction="1" aria-label="Move step down" ${index === appState.sequenceSteps.length - 1 ? "disabled" : ""}>↓</button>
       <button class="button ghost-danger picker-order" type="button" data-remove-sequence-step="${escapeHtml(step.key)}" aria-label="Remove step">×</button>
     </div>`;
   }).join("");
   renderSequenceCompatibility();
+}
+
+function finishDelayEdit(apply) {
+  const draft = appState.editingDelay;
+  if (!draft) return true;
+  if (apply) {
+    const input = $("[data-delay-input]");
+    if (!input.reportValidity()) return false;
+    const step = appState.sequenceSteps.find(item => item.key === draft.key);
+    step.seconds = input.valueAsNumber;
+  }
+  appState.editingDelay = null;
+  renderSequenceSteps();
+  $(`[data-edit-step="${CSS.escape(draft.key)}"]`)?.focus({preventScroll:true});
+  return true;
 }
 
 async function loadActions() {
@@ -2004,20 +1993,24 @@ function renderSequences() {
     list.innerHTML = '<div class="empty-state">No sequences created</div>';
     return;
   }
-  const activeId = String(appState.robot.sequence?.id ?? "");
+  const status = appState.robot.sequence || {};
+  const activeId = String(status.id ?? "");
   const sequenceRunning = motionIsRunning();
-  list.innerHTML = appState.sequences.map((sequence) => {
-    const steps = sequence.steps || (sequence.action_ids || sequence.actions || []).map((actionId) => ({
-      type: "action",
-      action_id: actionId,
-    }));
-    const actionCount = steps.filter((step) => step.type === "action").length;
+  if (sequenceRunning) $("#sequence-step-mode").checked = !!status.step_by_step;
+  const current = appState.visionSequence?.id;
+  const ordered = current ? [...appState.sequences].sort((a,b) => Number(b.id === current) - Number(a.id === current)) : appState.sequences;
+  list.innerHTML = ordered.map((sequence) => {
+    const steps = sequenceSteps(sequence);
     const delaySeconds = steps
       .filter((step) => step.type === "delay")
       .reduce((total, step) => total + Number(step.seconds || 0), 0);
-    const delaySummary = delaySeconds > 0 ? ` · ${formatNumber(delaySeconds, 1)} s delay` : "";
+    const delaySummary = delaySeconds > 0 ? ` · ${Number(delaySeconds.toFixed(3))} s delay` : "";
     const compatibility = sequenceCompatibility(steps);
     const running = sequenceRunning && String(sequence.id) === activeId;
+    const waiting = running && status.status === "waiting" && status.step_token;
+    const failed = !sequenceRunning && status.status === "failed" && String(sequence.id) === activeId;
+    const id = escapeHtml(sequence.id);
+    const progress = running ? (waiting ? "Next: " : "") + sequenceStepText(status) : "";
     const modeSummary = appState.robot.backend === "mc_rtc"
       ? ` · ${compatibility.valid ? "QP ready" : "Needs edit"}`
       : "";
@@ -2025,21 +2018,29 @@ function renderSequences() {
       <div class="resource-heading">
         <div class="resource-title">
           <strong>${escapeHtml(sequence.name || `Sequence ${sequence.id}`)}</strong>
-          <p class="resource-meta">${steps.length} step${steps.length === 1 ? "" : "s"} · ${actionCount} action${actionCount === 1 ? "" : "s"}${delaySummary}${modeSummary}${running ? ' · <span class="resource-status">Running</span>' : ""}</p>
+          <p class="resource-meta">${steps.length} step${steps.length === 1 ? "" : "s"}${delaySummary}${modeSummary}</p>
+          ${running ? `<p class="resource-meta resource-status">${escapeHtml(progress)}</p>` : ""}
         </div>
         <div class="resource-actions">
-          <button class="button primary" type="button" data-sequence-execute="${escapeHtml(sequence.id)}" data-motion-command ${sequenceRunning || !compatibility.valid ? "disabled" : ""} title="${compatibility.valid ? "Execute sequence" : escapeHtml(compatibility.detail)}">Execute</button>
-          <button class="button secondary" type="button" data-sequence-edit="${escapeHtml(sequence.id)}">Edit</button>
-          ${running ? `<button class="button secondary" type="button" data-sequence-cancel="${escapeHtml(sequence.id)}">Cancel</button>` : ""}
-          <button class="button ghost-danger" type="button" data-sequence-delete="${escapeHtml(sequence.id)}">Delete</button>
+          ${running ? `
+            ${status.step_by_step ? `<button class="button primary" type="button" data-sequence-next="${id}" data-step-token="${escapeHtml(status.step_token || "")}" ${waiting ? "" : "disabled"}>Next step</button>` : ""}
+            <button class="button secondary" type="button" data-sequence-cancel="${id}">Cancel</button>
+          ` : `
+            <button class="button primary" type="button" data-sequence-execute="${id}" data-motion-command ${sequenceRunning || !compatibility.valid ? "disabled" : ""} title="${compatibility.valid ? "Execute sequence" : escapeHtml(compatibility.detail)}">Execute</button>
+            <button class="button secondary" type="button" data-sequence-edit="${id}" ${sequenceRunning ? "disabled" : ""}>Edit</button>
+            <button class="button secondary" type="button" data-sequence-copy="${id}" title="Duplicate sequence and its actions" ${sequenceRunning ? "disabled" : ""}>Duplicate</button>
+            <button class="button ghost-danger" type="button" data-sequence-delete="${id}" ${sequenceRunning ? "disabled" : ""}>Delete</button>
+          `}
         </div>
       </div>
+      ${failed ? `<p class="sequence-failure"><strong>${escapeHtml(sequenceStepText(status))} failed</strong>${escapeHtml(status.error || "The controller rejected the command")}</p>` : ""}
     </article>`;
   }).join("");
 }
 
 function closeSequenceEditor() {
   const form = $("#sequence-form");
+  appState.editingDelay = null;
   form.reset();
   appState.sequenceSteps = [];
   appState.editingSequenceId = null;
@@ -2070,9 +2071,7 @@ function editSequence(sequenceId) {
     (item) => String(item.id) === String(sequenceId),
   );
   if (!sequence) return;
-  const steps = sequence.steps || (sequence.action_ids || sequence.actions || []).map(
-    (actionId) => ({ type: "action", action_id: actionId }),
-  );
+  const steps = sequenceSteps(sequence);
   appState.editingSequenceId = String(sequence.id);
   appState.sequenceSteps = steps.map((step) => ({ ...step, key: sequenceStepKey() }));
   $("#sequence-form [name='name']").value = sequence.name || "";
@@ -2115,6 +2114,7 @@ function renderZones() {
     list.innerHTML = '<div class="empty-state">No restricted zones</div>';
     return;
   }
+  const expanded = new Set($$("details[open]", list).map(item => item.dataset.zoneDetails));
   list.innerHTML = zones.map((zone) => {
     const center = vectorFrom(zone, "center");
     const shape = zone.shape || "box";
@@ -2128,8 +2128,9 @@ function renderZones() {
       const size = vectorFrom(zone, "size");
       dimensions = `Size ${formatNumber(size.x, 3)} × ${formatNumber(size.y, 3)} × ${formatNumber(size.z, 3)} m`;
     }
+    let slowdown = "";
     if (zone.envelope && appState.robot.backend !== "mc_rtc") {
-      dimensions += ` · Slowdown: ${formatNumber(zone.envelope.thickness_m * 100, 1)} cm · ${formatNumber(zone.envelope.speed_mps * 100, 1)} cm/s`;
+      slowdown = `<p class="resource-meta">Slowdown: ${formatNumber(zone.envelope.thickness_m * 100, 1)} cm · ${formatNumber(zone.envelope.speed_mps * 100, 1)} cm/s</p>`;
     }
     const enabled = zone.enabled !== false;
     const actions = `<label class="zone-toggle${enabled ? " active" : ""}">
@@ -2142,16 +2143,26 @@ function renderZones() {
       <div class="resource-heading">
         <div class="resource-title">
           <strong>${escapeHtml(zone.name || `Zone ${zone.id}`)}</strong>
-          <p class="resource-meta">${shapeLabel} · Center ${formatNumber(center.x, 3)}, ${formatNumber(center.y, 3)}, ${formatNumber(center.z, 3)} m · ${dimensions}</p>
+          <p class="resource-meta">${shapeLabel}</p>
         </div>
         <div class="resource-actions">${actions}</div>
       </div>
+      <details class="zone-details" data-zone-details="${escapeHtml(zone.id)}" ${expanded.has(String(zone.id)) ? "open" : ""}>
+        <summary>Details</summary>
+        <p class="resource-meta">Center (X, Y, Z): ${formatNumber(center.x, 3)}, ${formatNumber(center.y, 3)}, ${formatNumber(center.z, 3)} m</p>
+        <p class="resource-meta">${dimensions}</p>
+        ${slowdown}
+      </details>
     </article>`;
   }).join("");
 }
 
 function syncZoneEnvelopeControls() {
   const supported = appState.robot.backend !== "mc_rtc";
+  const coverage = $("#zone-coverage");
+  const message = supported ? "Keep the entire gripper outside red zones. Place objects on flat tops."
+    : "The controller checks the tool center point only.";
+  if (coverage.textContent !== message) coverage.textContent = message;
   const showOptions = supported && $("#zone-envelope-toggle").checked;
   $("#zone-envelope").hidden = !supported;
   $("#zone-envelope-options").hidden = !showOptions;
@@ -2199,32 +2210,65 @@ async function loadZones() {
   updateZoneEditorPresentation();
 }
 
+async function saveProgramForm(form, button, save) {
+  if (motionIsRunning() || form.dataset.saving) return;
+  form.dataset.saving = "true";
+  syncProgramLocks();
+  try {
+    await withBusy(button, save);
+  } catch {
+    // withBusy displays errors; leave the draft open for correction.
+  } finally {
+    delete form.dataset.saving;
+    syncProgramLocks();
+  }
+}
+
+async function saveActionEdit(asCopy) {
+  const id = appState.editingActionId;
+  const context = appState.editingStep;
+  const step = context && appState.sequenceSteps.find(item => item.key === context.key);
+  if ((context && step?.action_id !== id) || (asCopy && !step)) {
+    throw new Error("The sequence step changed. Reopen it before saving.");
+  }
+  const body = actionEditorPayload();
+  if (step && !asCopy && actionUseCount(id) > 1 &&
+      !window.confirm("Update the original action everywhere it is used? To change only this step, cancel and choose Save as copy.")) return;
+  const path = id ? `/api/actions/${encodeURIComponent(id)}` : "/api/actions";
+  const saved = await api(asCopy ? path + "/copy" : path, {
+    method: id && !asCopy ? "PUT" : "POST", body,
+  });
+  // Only the selected occurrence changes, even when the action is reused.
+  // Saving the sequence remains explicit so unrelated draft edits stay local.
+  if (asCopy) step.action_id = saved.id;
+  const index = appState.actions.findIndex(action => action.id === saved.id);
+  if (index < 0) appState.actions.push(saved);
+  else appState.actions[index] = saved;
+  closeActionEditor();
+  if (!step) renderActions();
+  renderSequences();
+  toast(asCopy ? `${saved.name} created. Save the sequence to keep this step.`
+    : id ? "Action updated" : "Action saved");
+}
+
 function setupResourceForms() {
   $("#action-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    const form = event.currentTarget;
-    withBusy($("button[type='submit']", form), async () => {
-      const editingId = appState.editingActionId;
-      await api(editingId ? `/api/actions/${encodeURIComponent(editingId)}` : "/api/actions", {
-        method: editingId ? "PUT" : "POST",
-        body: actionEditorPayload(),
-      });
-      await loadActions();
-      closeActionEditor();
-      toast(editingId ? "Action updated" : "Action saved");
-    }).catch(() => {});
+    const button = event.submitter || $("#action-editor-save");
+    saveProgramForm(event.currentTarget, button, () => saveActionEdit(button.id === "action-editor-copy"));
   });
 
   $("#sequence-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.currentTarget;
+    if (motionIsRunning() || appState.editingStep || !finishDelayEdit(true)) return;
     const compatibility = sequenceCompatibility(appState.sequenceSteps);
     if (!compatibility.valid) {
       toast(compatibility.detail, "error");
       return;
     }
     const data = new FormData(form);
-    withBusy($("button[type='submit']", form), async () => {
+    saveProgramForm(form, $("#sequence-submit"), async () => {
       const steps = appState.sequenceSteps.map(({ key: _key, ...step }) => step);
       const editingId = appState.editingSequenceId;
       await api(editingId ? `/api/sequences/${encodeURIComponent(editingId)}` : "/api/sequences", {
@@ -2234,7 +2278,7 @@ function setupResourceForms() {
       closeSequenceEditor();
       await loadSequences();
       toast(editingId ? "Sequence updated" : "Sequence created");
-    }).catch(() => {});
+    });
   });
 
   $("#sequence-new-button").addEventListener("click", openSequenceEditor);
@@ -2409,6 +2453,7 @@ function setupResourceEvents() {
     const execute = event.target.closest("[data-action-execute]");
     const menu = event.target.closest("[data-action-menu]");
     const edit = event.target.closest("[data-action-edit]");
+    const copy = event.target.closest("[data-action-copy]");
     const remove = event.target.closest("[data-action-delete]");
     if (execute) withBusy(execute, async () => {
       const id = execute.dataset.actionExecute;
@@ -2423,6 +2468,14 @@ function setupResourceEvents() {
       });
     }
     if (edit) editAction(edit.dataset.actionEdit);
+    if (copy) withBusy(copy, async () => {
+      const saved = await api(`/api/actions/${encodeURIComponent(copy.dataset.actionCopy)}/copy`, { method: "POST" });
+      await loadActions();
+      const button = $(`[data-action-menu="${CSS.escape(saved.id)}"]`);
+      button?.focus({preventScroll:true});
+      button?.closest(".action-card").scrollIntoView({block:"nearest"});
+      toast(`Created ${saved.name}`);
+    }).catch(() => {});
     if (remove) withBusy(remove, async () => {
       if (!window.confirm("Delete this action? Sequences that use it will also lose that step.")) return;
       await api(`/api/actions/${encodeURIComponent(remove.dataset.actionDelete)}`, { method: "DELETE" });
@@ -2454,7 +2507,34 @@ function setupResourceEvents() {
     renderSequenceSteps();
   });
 
-  $("#sequence-step-list").addEventListener("click", (event) => {
+  const stepList = $("#sequence-step-list");
+  stepList.addEventListener("input", event => {
+    if (event.target.matches("[data-delay-input]")) appState.editingDelay.value = event.target.value;
+  });
+  stepList.addEventListener("keydown", event => {
+    if (!event.target.matches("[data-delay-input]") || !["Enter", "Escape"].includes(event.key)) return;
+    event.preventDefault();
+    finishDelayEdit(event.key === "Enter");
+  });
+  stepList.addEventListener("click", (event) => {
+    if (motionIsRunning()) return;
+    if (event.target.closest("[data-delay-apply]")) return finishDelayEdit(true);
+    if (event.target.closest("[data-delay-cancel]")) return finishDelayEdit(false);
+    const edit = event.target.closest("[data-edit-step]");
+    if (edit) {
+      const index = appState.sequenceSteps.findIndex(step => step.key === edit.dataset.editStep);
+      const step = appState.sequenceSteps[index];
+      if (!step) return;
+      if (step.type === "delay") {
+        appState.editingDelay = {key: step.key, value: step.seconds};
+        renderSequenceSteps();
+        $("[data-delay-input]").focus();
+        $("[data-delay-input]").select();
+      } else {
+        editSequenceAction(step, index);
+      }
+      return;
+    }
     const remove = event.target.closest("[data-remove-sequence-step]");
     if (remove) {
       appState.sequenceSteps = appState.sequenceSteps.filter(
@@ -2477,14 +2557,34 @@ function setupResourceEvents() {
 
   $("#sequences-list").addEventListener("click", (event) => {
     const execute = event.target.closest("[data-sequence-execute]");
+    const next = event.target.closest("[data-sequence-next]");
+    const copy = event.target.closest("[data-sequence-copy]");
     const edit = event.target.closest("[data-sequence-edit]");
     const cancel = event.target.closest("[data-sequence-cancel]");
     const remove = event.target.closest("[data-sequence-delete]");
     if (execute) withBusy(execute, async () => {
-      await api(`/api/sequences/${encodeURIComponent(execute.dataset.sequenceExecute)}/execute`, { method: "POST" });
+      await api(`/api/sequences/${encodeURIComponent(execute.dataset.sequenceExecute)}/execute`, {
+        method: "POST", body: {step_by_step: $("#sequence-step-mode").checked},
+      });
       await refreshState({ silent: false });
       renderSequences();
-      toast("Sequence started");
+    }).catch(() => {});
+    if (next) withBusy(next, async () => {
+      try {
+        await api(`/api/sequences/${encodeURIComponent(next.dataset.sequenceNext)}/next`, {
+          method: "POST", body: {token: next.dataset.stepToken},
+        });
+      } finally {
+        await refreshState({silent:false});
+      }
+    }).catch(() => {});
+    if (copy) withBusy(copy, async () => {
+      const saved = await api(`/api/sequences/${encodeURIComponent(copy.dataset.sequenceCopy)}/copy`, {method:"POST"});
+      await Promise.all([loadActions(), loadSequences()]);
+      const button = $(`[data-sequence-edit="${CSS.escape(saved.id)}"]`);
+      button?.focus({preventScroll:true});
+      button?.closest(".resource-item").scrollIntoView({block:"nearest"});
+      toast(`Created ${saved.name}`);
     }).catch(() => {});
     if (edit) editSequence(edit.dataset.sequenceEdit);
     if (cancel) withBusy(cancel, async () => {
@@ -2602,11 +2702,12 @@ function setupGlobalCommands() {
 async function initialize() {
   buildJogControls();
   setupWorkspaceLayout();
-  setupTabs();
   setupCamera();
   setupVision();
   setupCalibration();
+  setupCaptureDemo();
   setupCodeLab();
+  setupVisionLab();
   setupCodeLabIntegration();
   setupActionDraftControls();
   setupJointDial();
@@ -2624,6 +2725,8 @@ async function initialize() {
     loadSequences().catch((error) => { renderSequences(); toast(`Sequences: ${error.message}`, "error"); }),
     loadZones().catch((error) => { renderZones(); toast(`Zones: ${error.message}`, "error"); }),
   ]);
+  setupTabs();
+  if (appState.mode === "s2" && appState.calibration.board?.attached && !$("#tab-calibration").classList.contains("active")) leaveCalibration();
   const pollState = async () => {
     await refreshState();
     appState.stateTimer = window.setTimeout(pollState, document.hidden ? 1000 : 150);

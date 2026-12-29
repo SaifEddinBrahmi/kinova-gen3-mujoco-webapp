@@ -7,6 +7,8 @@ import numpy as np
 
 from simulation.kinova_webapp.app.repository import Repository
 from simulation.kinova_webapp.app.simulator import HOME, MotionRejected, Simulator
+from simulation.kinova_webapp.app.vision_task import VisionTrial
+from simulation.kinova_webapp.tests.test_code_lab import SOLUTIONS
 
 
 class TeachingMotionTests(unittest.TestCase):
@@ -83,6 +85,72 @@ class TeachingMotionTests(unittest.TestCase):
             self.settle()
             np.testing.assert_allclose(self.sim._tcp_pose_locked()[1], other_flip, atol=.001)
 
+    def test_gripper_blocks_palm_and_swept_finger_collisions_before_motion(self):
+        self.sim.set_object_enabled(True)
+        for x in (.532, .556):
+            with self.assertRaisesRegex(MotionRejected, "Gripper collision"):
+                self.sim.set_cartesian_target([x, 0, .072], [.5]*4)
+            self.assertFalse(self.sim.state()["motion_active"])
+            np.testing.assert_allclose(self.sim.state()["joints"], HOME)
+        # Clear on either side, but the open fingers sweep through the box.
+        self.sim.set_object_enabled(False)
+        self.sim.set_cartesian_target([.485, -.14, .072], [.5]*4)
+        self.settle()
+        self.sim.set_object_enabled(True)
+        with self.assertRaisesRegex(MotionRejected, "finger"):
+            self.sim.set_cartesian_target([.485, .14, .072], [.5]*4)
+        self.assertFalse(self.sim.state()["motion_active"])
+
+    def test_object_activated_during_motion_stops_at_last_clear_pose(self):
+        self.sim.set_cartesian_target([.556, 0, .072], [.5]*4)
+        self.sim._step_kinematic_servo(.02)
+        self.sim.set_object_enabled(True)
+        for _ in range(500):
+            previous = self.sim.state()["joints"]
+            self.sim._step_kinematic_servo(.025)
+            if self.sim._stopped:
+                break
+        state = self.sim.state()
+        self.assertTrue(state["stopped"])
+        self.assertIn("Gripper collision", state["error"])
+        self.assertEqual(state["joints"], previous)
+        self.assertFalse(state["motion_active"])
+        self.assertIsNone(self.sim._gripper_collision(previous, 0))
+
+    def test_off_center_closure_and_moving_box_into_gripper_are_rejected(self):
+        self.sim.set_object_enabled(True)
+        self.sim.set_cartesian_target([.485, .005, .072], [.5]*4)
+        self.settle()
+        original = self.sim.state()
+        with self.assertRaisesRegex(MotionRejected, "finger"):
+            self.sim.set_gripper(1)
+        with self.assertRaisesRegex(MotionRejected, "finger"):
+            self.sim.execute_action(dict(type="joint", joints=HOME, gripper=.42))
+        with self.assertRaisesRegex(MotionRejected, "Gripper collision"):
+            self.sim.set_object_pose([.55, .005, .072], [.707, 0, 0, .707])
+        self.assertEqual(self.sim.state()["object"], original["object"])
+        self.assertFalse(self.sim.state()["motion_active"])
+        self.assertFalse(self.sim.state()["object_grasped"])
+        self.assertEqual(self.sim.state()["gripper_target"], 0)
+
+    def test_near_contact_is_not_a_grasp_until_the_fingers_close(self):
+        self.sim.set_object_enabled(True)
+        self.sim.set_cartesian_target([.485, .001, .072], [.5]*4)
+        self.settle()
+        self.sim.set_gripper(.35)
+        self.settle()
+        self.assertFalse(self.sim.state()["object_grasped"])
+        self.sim.set_gripper(1)
+        self.settle()
+        self.assertTrue(self.sim.state()["object_grasped"])
+        closure = self.sim.state()["gripper"]
+        self.assertLess(closure, .42)
+        self.assertIsNone(self.sim._gripper_collision(self.sim.state()["joints"], closure))
+        self.assertEqual(self.sim.set_gripper(1)["gripper_target"], closure)
+        self.sim.set_gripper(0)
+        self.settle()
+        self.assertFalse(self.sim.state()["object_grasped"])
+
     def test_tp1_wall_and_table_and_twenty_cm_pick_place(self):
         for name, lo, hi in (("Wall", [0,.4,.02], [.9,.45,.52]), ("Table", [0,-.3125,-.02], [1,.3125,.02])):
             with self.sim.zone_activation_guard() as validate:
@@ -96,23 +164,93 @@ class TeachingMotionTests(unittest.TestCase):
         with self.assertRaisesRegex(MotionRejected, "Wall"):
             move([.45,.48,.43])
         self.sim.set_object_enabled(True)
-        move([.532,0,.18])
-        move([.532,0,.07175])
-        self.sim.set_gripper(.35)
+        # The red platform's upper face is 20 mm above the worktable.
+        height = .02 + .07175
+        self.assertAlmostEqual(self.sim.state()["object"]["z"], height)
+        move([.485,0,.18])
+        move([.485,0,height])
+        self.sim.set_gripper(.42)
         self.settle()
         self.assertTrue(self.sim.state()["object_grasped"])
-        lift = move([.532,0,.22])
-        np.testing.assert_allclose(lift[:,0], .532, atol=.001)
+        lift = move([.485,0,.22])
+        np.testing.assert_allclose(lift[:,0], .485, atol=.001)
         np.testing.assert_allclose(lift[:,1], 0, atol=.001)
-        transfer = move([.532,.2,.22])
-        np.testing.assert_allclose(transfer[:,0], .532, atol=.001)
+        transfer = move([.485,.2,.22])
+        np.testing.assert_allclose(transfer[:,0], .485, atol=.001)
         np.testing.assert_allclose(transfer[:,2], .22, atol=.001)
-        move([.532,.2,.07175])
+        move([.485,.2,height])
         self.sim.set_gripper(0)
         self.settle()
-        move([.532,.2,.22])
+        move([.485,.2,.22])
         self.assertFalse(self.sim.state()["object_grasped"])
-        np.testing.assert_allclose(self.sim.state()["object"]["position"], [.65,.2,.07175], atol=.002)
+        np.testing.assert_allclose(self.sim.state()["object"]["position"], [.65,.2,height], atol=.002)
+
+    def test_carried_box_cannot_cross_wall_but_can_be_released_on_cylinder(self):
+        self.sim.set_mode("s2")
+        with self.sim.zone_activation_guard() as validate:
+            self.repo.create("zones", dict(name="Platform", shape="cylinder", center=[.70,-.05,.02],
+                                           height=.04, radius=.065), validate_candidate=validate)
+        self.sim.set_object_enabled(True)
+
+        def move(x, y, z):
+            self.sim.set_cartesian_target([x, y, z], [.5]*4)
+            self.settle(.02)
+
+        move(.435, .1, .072)
+        move(.535, .1, .072)
+        self.sim.set_gripper(.42)
+        self.settle(.02)
+        self.assertTrue(self.sim.state()["object_grasped"])
+        move(.535, .1, .192)
+        # Only the far edge of the box crosses this wall, midway through transfer.
+        with self.sim.zone_activation_guard() as validate:
+            wall = self.repo.create("zones", dict(name="Side wall", min=[.728,.02,.15],
+                                                 max=[.734,.03,.24]), validate_candidate=validate)
+        with self.assertRaisesRegex(MotionRejected, "carried object.*Side wall"):
+            move(.535, -.05, .192)
+        self.repo.delete("zones", wall["id"])
+        move(.535, -.05, .192)
+        with self.assertRaisesRegex(MotionRejected, "carried object.*Platform"):
+            move(.535, -.05, .072)
+        self.assertFalse(self.sim.state()["motion_active"])
+        move(.535, -.05, .112)
+        self.sim.set_gripper(0.)
+        self.settle(.02)
+        move(.435, -.05, .112)
+        for _ in range(300):
+            self.sim._step_kinematic_servo(.01)
+        self.assertFalse(self.sim.state()["object_grasped"])
+        np.testing.assert_allclose(self.sim.state()["object"]["position"], [.70,-.05,.11175], atol=.001)
+
+    def test_camera_guided_pick_and_place_onto_and_off_a_platform(self):
+        self.sim.set_mode("s2")
+        self.sim.calibration_restore()
+        sources = {key: value for key, value in SOLUTIONS.items() if key != "mask-quality"}
+        with self.sim.zone_activation_guard() as validate:
+            self.repo.create("zones", dict(name="Platform", shape="cylinder", center=[.70,-.05,.02],
+                                           height=.04, radius=.065), validate_candidate=validate)
+        self.sim.set_object_enabled(True)
+        for dy, dz in ((-.15, .04), (.15, -.04)):
+            trial = VisionTrial(self.sim, self.repo)
+            for _ in range(250):
+                self.sim._step_kinematic_servo(.01)
+            self.sim._render_sensor_locked()
+            body = {"sources": sources, "offset": [0.,0.,0.], "destination": [0.,dy,0.]}
+            target = trial.build(body)
+            self.assertAlmostEqual(target["placement_dz"], dz)
+            self.assertAlmostEqual(target["place"][2] - target["grasp"][2], dz)
+            self.assertAlmostEqual(target["lift"][2], target["transfer"][2])
+            sequence = trial.prepare({**body, "id": target["id"]})
+            self.assertTrue(trial.begin(sequence))
+            for action_id in sequence["action_ids"]:
+                self.sim.execute_action(self.repo.get("actions", action_id))
+                self.settle(.02)
+                trial.observe(self.sim.state())
+            trial.finish(self.sim.state())
+            self.assertTrue(trial.result["verified"], trial.result["message"])
+            self.assertAlmostEqual(self.sim.state()["object"]["z"], .07175 + max(0., dz), delta=.001)
+            self.sim.go_home()
+            self.settle(.02)
 
     def test_stop_holds_immediately_and_discards_the_remaining_path(self):
         self.sim.set_joint_targets(HOME+[1.,0,0,0,0,0,0])

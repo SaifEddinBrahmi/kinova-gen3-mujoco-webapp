@@ -121,14 +121,14 @@ For S2, the standalone simulator uses the virtual camera pose from the
 bundled model. Set `KINOVA_SIM_CALIBRATION` to an eye-to-hand calibration
 file if you need to override it.
 
-Open <http://127.0.0.1:8090>. To allow another laptop on the same trusted
+Open <http://127.0.0.1:8101> (student by default). To allow another laptop on the same trusted
 network to open the simulator UI:
 
 ```bash
 ./run.sh --backend kinematic --mode s1 --host 0.0.0.0
 ```
 
-Then open `http://ROBOT_PC_IP:8090` from the student laptop. This exposes only
+Then open `http://ROBOT_PC_IP:8101` from the student laptop. This exposes only
 the simulation application. Do not expose the port to an untrusted network.
 
 ### Parallel kinematic instances

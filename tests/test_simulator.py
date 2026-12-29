@@ -5,6 +5,7 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import cv2
 import mujoco
 import numpy as np
 
@@ -36,6 +37,9 @@ class SimulatorTests(unittest.TestCase):
 
     def setUp(self):
         self.simulator.set_object_enabled(False)
+        if self.simulator.calibration_state()["samples"]:
+            self.simulator.calibration_reset()
+            self.simulator.calibration_leave()
         self.simulator.reset()
 
     def test_exact_model_and_named_joint_binding(self):
@@ -199,7 +203,11 @@ class SimulatorTests(unittest.TestCase):
                 ))
             outer = zone_envelope(zones[0])
             state = simulator.set_joint_targets(goal)
-            for _ in range(600):
+            # The fingertips enter earlier and travel faster than the TCP.
+            # Allow the planned traversal time plus one second of servo margin.
+            duration = simulator.motion_time_remaining()
+            self.assertLess(duration, 20)
+            for _ in range(int(duration / .02) + 50):
                 previous = state["tcp"]["position"]
                 with simulator._lock:
                     simulator._step_kinematic_servo(0.02)
@@ -271,6 +279,7 @@ class SimulatorTests(unittest.TestCase):
     def test_teaching_object_is_inactive_on_startup_in_both_modes(self):
         for mode in ("s1", "s2"):
             with self.subTest(mode=mode):
+                expected = [.65, 0, .07175] if mode == "s1" else [.70, .10, .07175]
                 simulator = Simulator(self.repository, autostart=False, mode=mode)
                 try:
                     self.assertFalse(simulator.state()["object"]["enabled"])
@@ -278,10 +287,25 @@ class SimulatorTests(unittest.TestCase):
                     self.assertFalse(np.any(simulator.model.geom_rgba[simulator._object_geoms, 3]))
                     self.assertFalse(np.any(simulator.model.geom_contype[simulator._object_geoms]))
                     self.assertFalse(np.any(simulator.model.geom_conaffinity[simulator._object_geoms]))
-                    self.assertTrue(simulator.set_object_enabled(True)["object"]["enabled"])
-                    self.assertTrue(simulator.reset()["object"]["enabled"])
+                    obj = simulator.set_object_enabled(True)["object"]
+                    self.assertTrue(obj["enabled"])
+                    np.testing.assert_allclose(obj["position"], expected)
+                    simulator.set_object_pose([.60, .12, .08], [1, 0, 0, 0])
+                    np.testing.assert_allclose(simulator.reset_object()["object"]["position"], expected)
+                    simulator.set_object_pose([.60, .12, .08], [1, 0, 0, 0])
+                    obj = simulator.reset()["object"]
+                    self.assertTrue(obj["enabled"])
+                    np.testing.assert_allclose(obj["position"], expected)
                 finally:
                     simulator.close()
+
+    def test_mode_switch_preserves_a_placed_box_but_updates_the_default(self):
+        with Simulator(autostart=False, mode="s1") as sim:
+            sim.set_mode("s2")
+            np.testing.assert_allclose(sim.set_object_enabled(True)["object"]["position"], [.70, .10, .07175])
+            sim.set_object_pose([.60, .12, .08], [1, 0, 0, 0])
+            np.testing.assert_allclose(sim.set_mode("s1")["object"]["position"], [.60, .12, .08])
+            np.testing.assert_allclose(sim.reset_object()["object"]["position"], [.65, 0, .07175])
 
     def test_gripper_mimic_joints_remain_symmetric(self):
         self.simulator.set_gripper(0.5)
@@ -301,21 +325,21 @@ class SimulatorTests(unittest.TestCase):
         self.simulator.set_object_enabled(True)
         rotation = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float)
         quaternion = _matrix_to_quaternion(rotation)
-        self.simulator.set_cartesian_target([0.532, 0.0, 0.07175], quaternion)
-        with self.simulator._lock:
-            self.simulator._target = self.simulator._goal.copy()
-            self.simulator.data.qpos[self.simulator._qpos] = self.simulator._target
-            np.testing.assert_allclose(
-                self.simulator.data.qpos[
-                    self.simulator._object_qpos : self.simulator._object_qpos + 2
-                ],
-                [0.65, 0.0],
-                atol=1e-6,
-            )
-            import mujoco
-
-            mujoco.mj_forward(self.simulator.model, self.simulator.data)
-        self.simulator.set_gripper(0.35)
+        # A diagonal shortcut from Home hits the side of the offset box.
+        with self.assertRaisesRegex(MotionRejected, "Gripper collision"):
+            self.simulator.set_cartesian_target([.535, .100, .072], quaternion)
+        for x in (.435, .535):
+            self.simulator.set_cartesian_target([x, .100, .072], quaternion)
+            for _ in range(500):
+                self.simulator._step_kinematic_servo(.025)
+                if not self.simulator._path:
+                    break
+            self.assertFalse(self.simulator.state()["motion_active"])
+            self.assertIsNone(self.simulator.state()["error"])
+            np.testing.assert_allclose(self.simulator.state()["tcp"]["position"], [x, .100, .072], atol=.0005)
+        np.testing.assert_allclose(self.simulator.state()["object"]["position"][:2],
+                                   [.70, .10], atol=1e-6)
+        self.assertAlmostEqual(self.simulator.set_gripper(1.0)["gripper_target"], .42, places=3)
         with self.simulator._lock:
             for _ in range(20):
                 self.simulator._step_kinematic_servo(0.2)
@@ -327,7 +351,7 @@ class SimulatorTests(unittest.TestCase):
             initial_z = float(
                 self.simulator.data.qpos[self.simulator._object_qpos + 2]
             )
-        self.simulator.set_cartesian_target([0.532, 0.0, 0.22175], quaternion)
+        self.simulator.set_cartesian_target([.535, .100, .192], quaternion)
         with self.simulator._lock:
             for _ in range(100):
                 self.simulator._step_kinematic_servo(0.05)
@@ -343,6 +367,7 @@ class SimulatorTests(unittest.TestCase):
 
     def test_external_qp_mirror_latches_and_releases_object(self):
         self.simulator.set_object_enabled(True)
+        self.simulator.set_object_pose([.65, 0., .07175], [.707, 0., 0., .707])
         rotation = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float)
         quaternion = _matrix_to_quaternion(rotation)
 
@@ -384,7 +409,7 @@ class SimulatorTests(unittest.TestCase):
         np.testing.assert_allclose(state["object"]["position"], [0.60, 0.10, 0.10])
         restored = self.simulator.reset_object()
         np.testing.assert_allclose(
-            restored["object"]["position"], [0.65, 0.0, 0.07175], atol=1e-6
+            restored["object"]["position"], [0.70, 0.10, 0.07175], atol=1e-6
         )
         with self.assertRaises(MotionRejected):
             self.simulator.set_object_pose([1.2, 0.0, 0.1], [1, 0, 0, 0])
@@ -501,31 +526,160 @@ class SimulatorTests(unittest.TestCase):
             self.simulator.move_camera(azimuth=float("nan"))
 
     def test_virtual_charuco_calibration_workflow(self):
-        import mujoco
-
-        self.simulator.calibration_start()
-        for index in range(len(PHYSICAL_CALIBRATION_ROUTE)):
-            self.simulator.calibration_next()
+        route = self.simulator.calibration_start()["route"]
+        self.assertEqual((route["minimum"], route["target"], route["total"]), (15, 20, 28))
+        state = self.simulator.calibration_next()
+        for number in range(1, 24):
+            self.assertEqual(state["route"]["candidate"]["number"], number)
             self.simulator.calibration_move()
             with self.simulator._lock:
-                joints, _, _ = self.simulator._calibration_route_pose_locked(index)
-                self.simulator.data.qpos[self.simulator._qpos] = joints
+                self.simulator.data.qpos[self.simulator._qpos] = self.simulator._goal
+                self.simulator._path = None
                 mujoco.mj_forward(self.simulator.model, self.simulator.data)
-            self.simulator.calibration_capture()
+            if number in (5, 9, 16):
+                with self.assertRaisesRegex(MotionRejected, "Skip pose"):
+                    self.simulator.calibration_capture()
+                failed = self.simulator.calibration_state()
+                self.assertEqual(failed["status"], "detection_failed")
+                self.assertLess(failed["detection"]["corners"], failed["board"]["minimum_corners"])
+                self.assertFalse(failed["readiness"]["capture_ready"])
+                self.assertEqual(failed["samples"], state["samples"])
+                state = self.simulator.calibration_next(skip=True)
+                continue
+            captured = self.simulator.calibration_capture()
+            self.assertIsNone(captured["route"]["candidate"]["outline"])
+            accepted = len(captured["samples"])
+            if accepted < route["target"]:
+                self.assertIsNone(captured["home"])
+            if accepted == 14:
+                with self.assertRaisesRegex(MotionRejected, "at least 15"):
+                    self.simulator.calibration_compute()
+            if accepted == 15:
+                self.assertIsNotNone(self.simulator.calibration_compute()["estimate"])
+                self.assertEqual(self.simulator.calibration_state()["home"], "returning")
+                for _ in range(500):
+                    self.simulator._step_kinematic_servo(.02)
+                    self.simulator._update_calibration_motion_status_locked()
+                    if self.simulator._path is None:
+                        break
+            if accepted < route["target"]:
+                state = self.simulator.calibration_next()
+
+        self.assertEqual(captured["route"]["skipped"], [4, 8, 15])
+        self.assertEqual(captured["home"], "returning")
+        np.testing.assert_allclose(self.simulator.state()["joint_targets"], HOME, atol=1e-8)
+        with self.assertRaisesRegex(MotionRejected, "Target reached"):
+            self.simulator.calibration_next()
+        for _ in range(500):
+            self.simulator._step_kinematic_servo(.02)
+            self.simulator._update_calibration_motion_status_locked()
+            if self.simulator._path is None:
+                break
+        self.assertEqual(self.simulator.calibration_state()["home"], "reached")
+        np.testing.assert_allclose(self.simulator.state()["joints"], HOME, atol=1e-8)
 
         state = self.simulator.calibration_compute()
-        self.assertEqual(len(state["samples"]), len(PHYSICAL_CALIBRATION_ROUTE))
+        self.assertEqual(len(state["samples"]), 20)
         self.assertEqual(
             state["route"]["candidate"]["label"],
-            PHYSICAL_CALIBRATION_ROUTE[-1][0],
+            PHYSICAL_CALIBRATION_ROUTE[19][0],
         )
         self.assertGreaterEqual(state["samples"][0]["markers"], 4)
         self.assertGreaterEqual(state["samples"][0]["corners"], 4)
         self.assertLess(state["samples"][0]["reprojection_error_px"], 1.0)
         validated = self.simulator.calibration_validate()
         self.assertTrue(validated["validation"]["accepted"])
+        self.assertEqual(validated["active_source"], "none")
+        self.assertIsNone(validated["reference"])
+        self.assertLess(validated["validation"]["translation_error_mm"], 2.0)
+        self.assertLess(validated["validation"]["rotation_error_deg"], .5)
+        self.assertTrue(self.simulator.calibration_image(0).startswith(b"\xff\xd8"))
         self.assertEqual(self.simulator.calibration_apply()["active_source"], "student")
+        left = self.simulator.calibration_leave()
+        self.assertFalse(left["board"]["attached"])
+        self.assertEqual(left["active_source"], "student")
+        reset = self.simulator.reset()["calibration"]
+        self.assertEqual(reset["active_source"], "student")
+        self.assertEqual(reset["estimate"], validated["estimate"])
+        self.assertEqual(len(reset["samples"]), 20)
         self.assertEqual(self.simulator.calibration_restore()["active_source"], "reference")
+
+    def test_calibration_skips_use_fallbacks_and_stop_at_end_of_route(self):
+        sim = self.simulator
+        sim.calibration_start()
+        with self.assertRaisesRegex(MotionRejected, "uncaptured"):
+            sim.calibration_next(skip=True)
+        sim.calibration_next()
+        sim.calibration_move()
+        sim.data.qpos[sim._qpos] = sim._goal
+        sim._path = None
+        mujoco.mj_forward(sim.model, sim.data)
+        saved = sim.calibration_capture()["samples"]
+        with self.assertRaisesRegex(MotionRejected, "uncaptured"):
+            sim.calibration_next(skip=True)
+        state = sim.calibration_next()
+        source_index = 1
+        for number in range(2, 29):
+            candidate = state["route"]["candidate"]
+            self.assertEqual(candidate["number"], number)
+            if number in (5, 9, 16):
+                self.assertIsNone(candidate["source_suggestion_index"])
+            else:
+                self.assertEqual(candidate["source_suggestion_index"], source_index)
+                self.assertEqual(candidate["label"], PHYSICAL_CALIBRATION_ROUTE[source_index][0])
+                source_index += 1
+            self.assertEqual(candidate["fallback"], number > 23)
+            state = sim.calibration_next(skip=True)
+        self.assertTrue(state["route"]["exhausted"])
+        self.assertIsNone(state["route"]["candidate"])
+        self.assertEqual(state["samples"], saved)
+        self.assertEqual(state["route"]["skipped"], list(range(1, 28)))
+        self.assertEqual(sim.calibration_next()["route"]["candidate"]["number"], 2)
+        self.assertEqual(sim.calibration_reset()["route"]["skipped"], [])
+        sim.calibration_leave()
+
+    def test_standalone_camera_rejects_bad_views_and_recovers_on_the_next_pose(self):
+        missing = Path(self.temporary.name) / "no-camera-override.calib"
+        with Simulator(autostart=False, calibration_path=missing) as sim:
+            sim.calibration_start()
+            state = sim.calibration_next()
+            for number in (5, 9, 16):
+                while state["route"]["candidate"]["number"] < number:
+                    state = sim.calibration_next(skip=True)
+                for expected in ("detection_failed", "ready_to_capture"):
+                    sim.calibration_move()
+                    for _ in range(1000):
+                        sim._step_kinematic_servo(.02)
+                        if sim._path is None:
+                            break
+                    self.assertIsNone(sim._path)
+                    sim._sensor_last_render_at = 0
+                    sim.refresh_frame()
+                    sim._update_calibration_motion_status_locked()
+                    state = sim.calibration_state()
+                    self.assertEqual(state["status"], expected)
+                    self.assertEqual(state["readiness"]["capture_ready"], expected == "ready_to_capture")
+                    state = sim.calibration_next(skip=True)
+
+    def test_calibration_retry_reuses_pose_without_counting_a_bad_image(self):
+        sim = self.simulator
+        sim.calibration_start()
+        sim.calibration_next()
+        sim.calibration_move()
+        sim.data.qpos[sim._qpos] = sim._goal
+        sim._path = None
+        mujoco.mj_forward(sim.model, sim.data)
+        with patch.object(sim, "_detect_charuco_board_locked", side_effect=MotionRejected("bad frame")):
+            with self.assertRaisesRegex(MotionRejected, "Skip pose"):
+                sim.calibration_capture()
+        state = sim.calibration_state()
+        self.assertEqual(state["status"], "detection_failed")
+        self.assertEqual(state["samples"], [])
+        self.assertIsNone(sim._sensor_qpos)
+        retried = sim.calibration_capture()
+        self.assertEqual([s["index"] for s in retried["samples"]], [0])
+        self.assertEqual(retried["route"]["skipped"], [])
+        sim.calibration_leave()
 
     def test_calibration_next_pose_updates_the_visible_candidate(self):
         self.simulator.calibration_start()
@@ -534,6 +688,9 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(first["route"]["current"], 0)
         self.assertEqual(second["route"]["current"], 1)
         self.assertEqual(second["status"], "candidate")
+        self.assertEqual(len(first["route"]["candidate"]["outline"]), 4)
+        self.assertNotEqual(first["route"]["candidate"]["outline"], second["route"]["candidate"]["outline"])
+        self.assertIsNone(self.simulator.calibration_leave()["route"]["candidate"]["outline"])
         self.assertNotEqual(
             first["route"]["candidate"]["joints_deg"],
             second["route"]["candidate"]["joints_deg"],
@@ -555,6 +712,112 @@ class SimulatorTests(unittest.TestCase):
         self.assertFalse(captured["readiness"]["capture_ready"])
         with self.assertRaisesRegex(MotionRejected, "already captured"):
             self.simulator.calibration_capture()
+
+    def test_calibration_targets_are_visible_but_not_part_of_the_observation(self):
+        sim = self.simulator
+        sim.calibration_start()
+        sim.calibration_next()
+        sim.refresh_frame()
+        raw = sim.sensor_frame("rgb")
+        original = sim._sensor_rgb.copy()
+
+        def colour_count(jpeg, lower, upper):
+            image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+            return cv2.countNonZero(cv2.inRange(image, lower, upper))
+
+        orange = (0, 100, 210), (55, 190, 255)
+        green = (45, 205, 30), (115, 255, 115)
+        for markers in (False, True):
+            self.assertGreater(colour_count(sim.calibration_display_frame(markers=markers), *orange), 1500)
+        self.assertGreater(colour_count(sim.frame(), *orange), 250)
+        self.assertEqual(raw, sim.sensor_frame("rgb"))
+        np.testing.assert_array_equal(original, sim._sensor_rgb)
+
+        sim.calibration_move()
+        sim.data.qpos[sim._qpos] = sim._goal
+        sim._path = None
+        mujoco.mj_forward(sim.model, sim.data)
+        sim._sensor_last_render_at = 0
+        sim.refresh_frame()
+        self.assertGreater(colour_count(sim.calibration_display_frame(), *green), 1500)
+        self.assertGreater(colour_count(sim.frame(), *green), 250)
+        sim.calibration_capture()
+        self.assertEqual(sim.calibration_display_frame(), sim.sensor_frame("rgb"))
+        self.assertEqual(sim.calibration_image(0), sim._calibration_overlay_frame)
+        sim.calibration_leave()
+
+    def test_optional_return_waits_for_home_before_next_pose(self):
+        sim = self.simulator
+        sim.calibration_start()
+        sim.calibration_next()
+        sim.calibration_move()
+        sim.data.qpos[sim._qpos] = sim._goal
+        mujoco.mj_forward(sim.model, sim.data)
+        sim._path = None
+        with self.assertRaisesRegex(MotionRejected, "return_home"):
+            sim.calibration_capture(return_home="false")
+        state = sim.calibration_capture(return_home=True)
+        self.assertEqual(state["home"], "returning")
+        with self.assertRaisesRegex(MotionRejected, "reaches Home"):
+            sim.calibration_next()
+        with self.assertRaisesRegex(MotionRejected, "reaches Home"):
+            sim.calibration_move()
+        sim.stop()
+        sim._update_calibration_motion_status_locked()
+        self.assertEqual(sim.calibration_state()["home"], "interrupted")
+        with self.assertRaisesRegex(MotionRejected, "Return home"):
+            sim.calibration_next()
+        sim.go_home()
+        for _ in range(500):
+            sim._step_kinematic_servo(.02)
+            sim._update_calibration_motion_status_locked()
+            if sim._path is None:
+                break
+        self.assertEqual(sim.calibration_state()["home"], "reached")
+        next_pose = sim.calibration_next()
+        self.assertEqual(next_pose["route"]["current"], 1)
+        self.assertIsNone(next_pose["home"])
+        self.assertEqual(len(next_pose["samples"]), 1)
+        sim.calibration_leave()
+
+    def test_blocked_home_preserves_captures_and_does_not_retry_motion(self):
+        sim = self.simulator
+        sim.calibration_start()
+        sim.calibration_next()
+        sim.calibration_move()
+        sim.data.qpos[sim._qpos] = sim._goal
+        mujoco.mj_forward(sim.model, sim.data)
+        sim._path = None
+        captured = sim.calibration_capture()
+        before = sim.data.qpos.copy()
+        with patch.object(sim, "go_home", side_effect=MotionRejected("path intersects protection zone")) as home:
+            sim._finish_collection_locked()
+            sim._update_calibration_motion_status_locked()
+            home.assert_called_once()
+        state = sim.calibration_state()
+        self.assertEqual(state["home"], "blocked")
+        self.assertEqual(state["samples"], captured["samples"])
+        self.assertIsNone(sim._path)
+        np.testing.assert_array_equal(before, sim.data.qpos)
+        sim.calibration_leave()
+
+    def test_camera_has_no_stand_and_is_separate_from_sensor_images(self):
+        sim = self.simulator
+        sim.calibration_leave()
+        for name in ("d435_stand_base", "d435_stand_post"):
+            self.assertEqual(mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_GEOM, name), -1)
+        sim.frame(show_camera=False)
+        sim.frame(show_camera=True)
+        sim.refresh_frame()
+        self.assertIsNone(sim._frame_error)
+        camera_frame = sim.frame(show_camera=True)
+        self.assertNotEqual(sim.frame(), camera_frame)
+        # Toggling axes should not briefly switch to the camera-free image.
+        self.assertEqual(sim.frame(show_camera=True, base_axes=True), camera_frame)
+        sim.refresh_frame()
+        self.assertNotEqual(sim.frame(show_camera=True, base_axes=True), camera_frame)
+        self.assertEqual(sim.model.geom("d435_body").group[0], 5)
+        self.assertEqual(mujoco.MjvOption().geomgroup[5], 0)
 
     def test_perception_camera_uses_active_calibration(self):
         calibration = Path(__file__).with_name("fixtures") / "eye_to_hand.calib"
@@ -617,6 +880,62 @@ class SimulatorTests(unittest.TestCase):
         )
         self.assertGreater(np.count_nonzero(mask), 1000)
         self.assertEqual(overlay.shape, rgb.shape)
+
+    def test_s2_robot_coordinates_require_applied_calibration_even_for_snapshots(self):
+        with Simulator(autostart=False, mode="s2") as sim:
+            sim.set_object_enabled(True)
+            sim._render_sensor_locked()
+            robot_fields = {"camera_to_base", "camera_pose", "base_point_m", "grasp_pose", "object_center_m"}
+            self.assertEqual(sim.calibration_state()["active_source"], "none")
+            self.assertIsNone(sim.calibration_state()["reference"])
+            rgb, info = sim.detection_frame()
+            self.assertEqual(rgb, sim.sensor_frame("rgb"))
+            self.assertEqual(info["contour"], sim.vision_snapshot()[0]["contour"])
+            bounds = cv2.boundingRect(np.asarray(info["contour"], dtype=np.int32))
+            self.assertEqual(info["bounding_box"], dict(zip(("x", "y", "width", "height"), bounds)))
+            for frame in [sim.perception(), sim.vision_snapshot()[0]]:
+                self.assertTrue(frame["detected"])
+                self.assertIn("pixel", frame)
+                self.assertIn("camera_point_m", frame)
+                self.assertTrue(robot_fields.isdisjoint(frame))
+            with self.assertRaisesRegex(MotionRejected, "Camera calibration is required to calculate robot coordinates"):
+                sim.vision_snapshot(require_object=True)
+            with self.assertRaisesRegex(MotionRejected, "validate"):
+                sim.calibration_apply()
+            sim.calibration_restore()
+            sim._render_sensor_locked()
+            self.assertTrue(robot_fields.issubset(sim.vision_snapshot(require_object=True)[0]))
+            self.assertEqual(sim.go_home()["calibration"]["active_source"], "reference")
+            self.assertEqual(sim.reset()["calibration"]["active_source"], "reference")
+            sim._render_sensor_locked()
+            sim.calibration_reset()
+            self.assertTrue(robot_fields.isdisjoint(sim.perception()))
+            sim.calibration_leave()
+            sim._render_sensor_locked()
+            self.assertTrue(robot_fields.isdisjoint(sim.vision_snapshot()[0]))
+
+    def test_rgbd_grasp_matches_demo_and_switches_to_overhead_near_base(self):
+        with Simulator(autostart=False, mode="s2") as sim:
+            sim.calibration_restore()
+            sim.set_object_enabled(True)
+            sim._render_sensor_locked()
+            default = sim.perception()["grasp_pose"]
+            np.testing.assert_allclose(default["position"], [.535, .1, .072], atol=.0011)
+            self.assertEqual(default["pregrasp_offset"], [-.1, 0, 0])
+            self.assertEqual(default["lift_height"], .12)
+            for x, y, expected, roll in ((.65, 0, [.485, 0, .072], 90),
+                                         (.55, -.1, [.55, -.1, .264], 180)):
+                sim.set_object_pose([x, y, .07175], [.707, 0, 0, .707])
+                sim._render_sensor_locked()
+                pose = sim.perception()["grasp_pose"]
+                np.testing.assert_allclose(pose["position"], expected, atol=.0011)
+                self.assertEqual(pose["rpy_deg"], [roll, 0, 90])
+                self.assertEqual(pose["pregrasp_offset"], [0, 0, .12])
+                self.assertEqual(pose["closure"], .42)
+            sim.set_object_pose([.65, 0, .07175], [1, 0, 0, 0])
+            sim._render_sensor_locked()
+            self.assertTrue(sim.perception()["detected"])
+            self.assertIsNone(sim.perception()["grasp_pose"])
 
     def test_perception_threshold_configuration_is_bounded(self):
         configured = self.simulator.set_perception_config(

@@ -85,6 +85,10 @@
 
   <worldbody>
     <light name="top" pos="0 0 2" mode="trackcom"/>
+    <!-- Non-contact distance-query slot. Only the simulator's scratch data
+         positions it; actual zones are drawn separately in the workspace. -->
+    <geom name="tp_zone_probe" type="box" size=".001 .001 .001"
+          contype="0" conaffinity="0" group="4" rgba="0 0 0 0"/>
 
     <!-- The robot base origin is level with the classroom work surface. -->
     <geom name="tp_table_top" class="tpContact" type="box" pos="0.45 0 -0.025"
@@ -93,34 +97,26 @@
     <!-- Simplified Intel RealSense D435 eye-to-hand installation. The body pose
          is overwritten at application startup from the active hand-eye
          calibration file. camera_link follows the ROS convention: +X forward,
-         +Y left and +Z up. The MuJoCo camera uses +X right, +Y up and -Z view. -->
+         +Y left and +Z up. The MuJoCo camera uses +X right, +Y up and -Z view.
+         Group 5 is only enabled for the Actions / Sequences workspace. -->
     <body name="d435_camera_link" pos="1.2151745 0.0531637 1.0346372"
           quat="-0.04717085 -0.44856207 0.00785790 0.89247142">
       <geom name="d435_body" type="box" pos="0 0 0" size="0.013 0.045 0.0125"
-            rgba="0.36 0.39 0.42 1" contype="0" conaffinity="0" group="1"/>
+            rgba="0.82 0.86 0.89 1" contype="0" conaffinity="0" group="5"/>
       <geom name="d435_front" type="box" pos="0.0135 0 0" size="0.001 0.043 0.011"
-            rgba="0.05 0.06 0.07 1" contype="0" conaffinity="0" group="1"/>
+            rgba="0.05 0.06 0.07 1" contype="0" conaffinity="0" group="5"/>
       <geom name="d435_rgb_lens" type="cylinder" pos="0.015 -0.025 0"
             quat="0.70710678 0 0.70710678 0" size="0.006 0.002"
-            rgba="0.06 0.12 0.18 1" contype="0" conaffinity="0" group="1"/>
+            rgba="0.06 0.12 0.18 1" contype="0" conaffinity="0" group="5"/>
       <geom name="d435_left_ir" type="cylinder" pos="0.015 0.004 0"
             quat="0.70710678 0 0.70710678 0" size="0.005 0.002"
-            rgba="0.09 0.10 0.11 1" contype="0" conaffinity="0" group="1"/>
+            rgba="0.09 0.10 0.11 1" contype="0" conaffinity="0" group="5"/>
       <geom name="d435_right_ir" type="cylinder" pos="0.015 0.028 0"
             quat="0.70710678 0 0.70710678 0" size="0.005 0.002"
-            rgba="0.09 0.10 0.11 1" contype="0" conaffinity="0" group="1"/>
+            rgba="0.09 0.10 0.11 1" contype="0" conaffinity="0" group="5"/>
       <camera name="d435_color" pos="0.016 -0.025 0"
               xyaxes="0 -1 0 0 0 1" fovy="42.5"/>
     </body>
-
-    <!-- A neutral stand makes the fixed camera placement legible in the
-         workcell without participating in collision or robot motion. -->
-    <geom name="d435_stand_base" type="cylinder" pos="1.215 0.053 0.012"
-          size="0.085 0.012" rgba="0.20 0.23 0.26 1"
-          contype="0" conaffinity="0" group="1"/>
-    <geom name="d435_stand_post" type="cylinder" pos="1.215 0.053 0.50"
-          size="0.014 0.50" rgba="0.25 0.28 0.31 1"
-          contype="0" conaffinity="0" group="1"/>
 
     <!-- Physical 102 g project object: 143.5 x 92.7 x 52.1 mm. The free joint
          enables carrying and placing. Rotate 90 degrees around table Z so the
@@ -185,6 +181,9 @@
                     <geom mesh="bracelet_no_vision_link_visual"/>
                     <geom class="robotCollision" mesh="bracelet_no_vision_link_collision"/>
                     <body name="end_effector_link" quat="0 1 0 0" pos="0 0 -0.061525">
+                      <!-- Retain protection of the original tool reference point. -->
+                      <geom name="tp_zone_tcp" type="sphere" size=".000001" mass="0"
+                            contype="0" conaffinity="0" group="4" rgba="0 0 0 0"/>
 		      <site name="ft_site" size="0.01" pos="0.0 0.0 0.0"/>
                       <!-- Robotiq 2F-85 passive joints — required to match mc_kinova 13-DOF model -->
                       <body name="robotiq_85_base_link" pos="0 0 0">
@@ -272,7 +271,21 @@
       </body>
     </body>
 
+    <!-- Non-rendered contact primitives for nearby active red zones. -->
+    <replicate count="16">
+      <body name="tp_zone_body" mocap="true" pos="0 0 -0.1">
+        <geom name="tp_zone_surface" type="box" size=".001 .001 .001"
+              contype="0" conaffinity="0" group="4" rgba="0 0 0 0"/>
+      </body>
+    </replicate>
   </worldbody>
+
+  <contact>
+    <!-- Explicit pairs keep the editable supports local to the teaching
+         object, independent of the arm's collision masks and mesh BVH. -->
+    <pair geom1="tp_object_collision" geom2="tp_zone_surface" condim="4"
+          friction="1.2 1.2 .02 .002 .002" solref=".006 1" solimp=".95 .99 .001"/>
+  </contact>
 
   <equality>
     <!-- Robotiq 2F-85 mimic joints, matching the URDF/RViz linkage. -->

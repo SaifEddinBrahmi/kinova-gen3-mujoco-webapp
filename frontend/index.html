@@ -57,11 +57,10 @@
         <div>
           <h1 id="camera-title">Live workspace</h1>
           <p id="camera-subtitle">MuJoCo workcell view</p>
-          <output id="zone-motion-speed" aria-live="off" hidden></output>
         </div>
         <div class="camera-heading-actions">
           <button id="layout-reset-button" class="camera-tool" type="button" aria-label="Reset panel layout" title="Reset panel layout">↔</button>
-          <div class="camera-state"><span class="live-dot" aria-hidden="true"></span> Live</div>
+          <div class="camera-state"><span class="live-dot" aria-hidden="true"></span> <span id="frame-status">Live</span></div>
           <div class="camera-tools" aria-label="Workspace camera zoom">
             <button id="zoom-out-button" class="camera-tool" type="button" aria-label="Zoom out" title="Zoom out">−</button>
             <button id="zoom-reset-button" class="camera-tool camera-tool-reset" type="button" aria-label="Reset zoom" title="Reset zoom">1:1</button>
@@ -76,16 +75,26 @@
         <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="mask" aria-pressed="false">Mask</button>
         <button class="camera-view-button" data-mode="s2" type="button" data-camera-view="detection" aria-pressed="false">Detection</button>
       </div>
+      <div id="depth-scale" hidden><span>Near · 0.20 m</span><i></i><span>1.50 m · Far</span></div>
       <div id="base-axes-controls" class="workspace-axes-controls">
         <label class="workspace-axes-toggle">
           <input id="base-axes-toggle" type="checkbox">
           <span>Show base axes</span>
+        </label>
+        <label id="trajectory-control" class="workspace-axes-toggle" hidden>
+          <input id="trajectory-toggle" type="checkbox">
+          <span>Show trajectory</span>
         </label>
         <span id="base-axes-key" class="base-axes-key" hidden>
           <span class="base-axis-x">+X forward</span>
           <span class="base-axis-y">+Y left</span>
           <span class="base-axis-z">+Z up</span>
         </span>
+      </div>
+      <div id="detection-controls" role="group" aria-label="Detection overlays" hidden>
+        <label><input type="checkbox" id="detection-box-toggle" aria-controls="detection-box" checked>Bounding box</label>
+        <label><input type="checkbox" id="detection-contour-toggle" aria-controls="detection-contour" checked>Object contour</label>
+        <label><input type="checkbox" id="detection-centroid-toggle" aria-controls="detection-centroid" checked>Centroid</label>
       </div>
       <div id="rgb-overlay-controls" class="rgb-overlay-controls" hidden>
         <label class="rgb-overlay-toggle">
@@ -96,6 +105,21 @@
       </div>
       <div class="camera-frame workspace-view" id="camera-frame" title="Drag to orbit, Shift-drag to pan, and use the wheel to zoom">
         <img id="live-frame" alt="Live view of the Kinova robot workspace" draggable="false">
+        <svg id="detection-overlay" aria-hidden="true" fill="none" hidden>
+          <polygon id="detection-contour" stroke="white" stroke-width="2" stroke-linejoin="round"/>
+          <!-- Keep the dashed stroke outside the measured box so it cannot cover the contour. -->
+          <mask id="box-exterior" maskUnits="userSpaceOnUse" x="0" y="0" width="100%" height="100%">
+            <rect width="100%" height="100%" fill="white"/>
+            <use href="#detection-box" fill="black" stroke="black" stroke-width="2"/>
+          </mask>
+          <g mask="url(#box-exterior)" stroke="#ff227e" stroke-width="8" stroke-dasharray="6 4">
+            <rect id="detection-box"/>
+          </g>
+          <g id="detection-centroid">
+            <path d="M-8 0H8 M0 -8V8" stroke="#182024" stroke-width="4"/>
+            <path d="M-8 0H8 M0 -8V8" stroke="#ffdc1f" stroke-width="2"/>
+          </g>
+        </svg>
         <div id="mc-rtc-view" class="mc-rtc-view" hidden></div>
         <div id="camera-error" class="camera-error" hidden>Camera feed unavailable</div>
       </div>
@@ -127,7 +151,7 @@
         <button class="tab" id="tab-sequences" type="button" role="tab" aria-selected="false" aria-controls="panel-sequences" data-tab="sequences">Sequences</button>
         <button class="tab" id="tab-vision" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-vision" data-tab="vision">Vision</button>
         <button class="tab" id="tab-calibration" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-calibration" data-tab="calibration">Calibration</button>
-        <button class="tab" id="tab-code-lab" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-code-lab" data-tab="code-lab">Code Lab</button>
+        <button class="tab" id="tab-code-lab" data-mode="s2" type="button" role="tab" aria-selected="false" aria-controls="panel-code-lab" data-tab="code-lab">Vision Lab</button>
         <button class="tab" id="tab-object" type="button" role="tab" aria-selected="false" aria-controls="panel-object" data-tab="object">Object</button>
         <button class="tab" id="tab-zones" type="button" role="tab" aria-selected="false" aria-controls="panel-zones" data-tab="zones">Zones</button>
       </nav>
@@ -136,7 +160,7 @@
         <section class="tab-panel active" id="panel-actions" role="tabpanel" aria-labelledby="tab-actions">
           <div id="actions-library">
             <div class="section-heading action-page-heading">
-              <div><h2>Actions <span id="actions-count" class="count-badge">0</span></h2><p>Saved joint, pose, and end-effector commands</p></div>
+              <div><h2>Actions <span id="actions-count" class="count-badge">0</span></h2></div>
               <div class="action-file-tools">
                 <button id="action-import-button" class="button secondary" type="button">Import</button>
                 <button id="action-export-button" class="button secondary" type="button">Export</button>
@@ -155,7 +179,7 @@
                   <option value="joint">Joint angles</option>
                   <option value="cartesian">Pose</option>
                   <option value="gripper">End effector</option>
-                  <option value="pick_place">Pick &amp; place</option>
+                  <option value="pick_place" data-mc-rtc-only>Pick &amp; place</option>
                 </select>
               </label>
             </div>
@@ -165,7 +189,7 @@
                 <button type="button" data-new-action="cartesian"><span class="create-icon">XYZ</span><span>Pose</span></button>
                 <button type="button" data-new-action="joint"><span class="create-icon">∠</span><span>Joint Angles</span></button>
                 <button type="button" data-new-action="gripper"><span class="create-icon">EE</span><span>End Effector</span></button>
-                <button type="button" data-new-action="pick_place"><span class="create-icon">PP</span><span>Pick &amp; Place</span></button>
+                <button type="button" data-new-action="pick_place" data-mc-rtc-only><span class="create-icon">PP</span><span>Pick &amp; Place</span></button>
               </div>
               <button id="action-add-button" class="floating-add" type="button" aria-label="Create action" aria-expanded="false" title="Create action">+</button>
             </div>
@@ -175,35 +199,36 @@
             <div class="inline-editor-heading">
               <button id="action-editor-cancel" class="back-button" type="button" aria-label="Back to actions">←</button>
               <div>
-                <span id="action-editor-kind" class="action-kind">Joint Angles</span>
+                <span id="action-editor-kind" class="action-kind" hidden></span>
                 <h2 id="action-editor-title">New Joint Angles</h2>
               </div>
             </div>
             <input name="type" type="hidden" value="joint">
+            <p id="step-action-note" class="parameter-note" hidden></p>
             <label class="field action-name-field">Action name<input name="name" type="text" maxlength="60" placeholder="New Joint Angles" required></label>
 
             <section id="action-joint-editor" class="inline-type-editor">
-              <div class="panel-toolbar"><div><h2>Joint angles</h2><p>One independent joint, 1° per click</p></div></div>
               <div id="joint-list" class="joint-list" aria-label="Joint controls"></div>
             </section>
 
             <section id="action-pose-editor" class="inline-type-editor" hidden>
-              <div class="panel-toolbar"><div><h2>Cartesian pose</h2><p>Independent axes, 1 mm or 1° per click</p></div></div>
+              <aside id="action-grasp" class="grasp-card" hidden>
+                <h3>Vision · Grasp pose <small>Reference only</small></h3>
+                <details><summary>Grasp steps</summary></details>
+              </aside>
               <div id="cartesian-list" class="cartesian-grid" aria-label="Cartesian controls"></div>
             </section>
 
             <section id="action-gripper-editor" class="inline-type-editor" hidden>
               <div class="gripper-control inline-gripper-control">
-                <div><h2>End effector</h2><p id="gripper-state">Current --</p></div>
-                <label class="gripper-value"><span>Target</span><input id="gripper-input" type="number" min="0" max="1" step="0.01" value="0" aria-label="Gripper target from zero to one"></label>
-                <input id="gripper-slider" class="inline-gripper-slider" type="range" min="0" max="1" step="0.01" value="0" aria-label="Gripper target slider">
-                <output id="gripper-percent" for="gripper-input gripper-slider">Closure 0% · Opening 100%</output>
+                <p id="gripper-state">Current: —</p>
+                <label class="gripper-value">Target: <input id="gripper-input" type="number" min="0" max="100" step="1" value="0" aria-label="Gripper closure (0–100%)">%</label>
+                <input id="gripper-slider" class="inline-gripper-slider" type="range" min="0" max="100" step="1" value="0" aria-label="Gripper closure (%)">
                 <div class="button-group">
                   <button class="button secondary" type="button" data-gripper="0">Open</button>
-                  <button class="button secondary" type="button" data-gripper="1">Close</button>
+                  <button class="button secondary" type="button" data-gripper="100">Close</button>
                 </div>
               </div>
-              <p class="parameter-note">This action changes only the gripper. The arm remains at its current target.</p>
             </section>
 
             <section id="action-pick-place-editor" class="inline-type-editor" hidden>
@@ -242,15 +267,19 @@
             </section>
 
             <div class="speed-control inline-speed-control">
-              <span><label for="speed-slider"><strong>Motion speed setting</strong></label><output id="speed-value" for="speed-slider">—</output></span>
+              <span><label for="speed-slider"><strong>Motion speed</strong></label><output id="speed-value" for="speed-slider">—</output></span>
               <input id="speed-slider" type="range" min="10" max="100" step="1" value="50" data-manual-motion disabled>
-              <output id="action-tcp-speed" aria-live="off" title="Estimated maximum at the current robot pose. Actual speed depends on the motion and any active envelope.">Estimated maximum: —</output>
+              <details class="speed-details">
+                <summary>Details</summary>
+                <output id="action-tcp-speed" aria-live="off" title="Estimated maximum at the current robot pose. Actual speed depends on the motion and any active envelope.">Estimated maximum: —</output>
+              </details>
             </div>
 
             <div class="inline-editor-actions">
               <button id="action-editor-close" class="button secondary" type="button">Cancel</button>
               <button id="action-editor-preview" class="button secondary" type="button" data-manual-motion>Test motion</button>
-              <button class="button primary" type="submit">Save action</button>
+              <button id="action-editor-save" class="button primary" type="submit">Save action</button>
+              <button id="action-editor-copy" class="button secondary" type="submit" hidden>Save as copy</button>
             </div>
           </form>
         </section>
@@ -258,9 +287,13 @@
         <section class="tab-panel" id="panel-sequences" role="tabpanel" aria-labelledby="tab-sequences" hidden>
           <div id="sequences-library">
             <div class="section-heading action-page-heading">
-              <div><h2>Sequences <span id="sequences-count" class="count-badge">0</span></h2><p>Run saved actions in a defined order</p></div>
-              <button id="sequence-new-button" class="button primary" type="button">New sequence</button>
+              <div>
+                <h2>Sequences <span id="sequences-count" class="count-badge">0</span></h2>
+                <label class="toggle-label sequence-run-mode"><input id="sequence-step-mode" type="checkbox" data-manual-motion>Run step by step</label>
+              </div>
+              <button id="sequence-new-button" class="button primary" type="button" data-manual-motion>New sequence</button>
             </div>
+            <div id="trial-banner" class="parameter-note" hidden><span></span> <button class="button secondary" id="trial-return" type="button">Return to final task</button></div>
             <div id="sequences-list" class="resource-list" aria-live="polite"></div>
           </div>
 
@@ -278,7 +311,7 @@
               <div id="sequence-action-picker" class="picker-list"></div>
             </fieldset>
             <div class="delay-builder span-2">
-              <label class="field">Delay (seconds)<input id="sequence-delay-seconds" type="number" min="0.1" max="300" step="0.1" value="1"></label>
+              <label class="field">Delay (seconds)<input id="sequence-delay-seconds" type="number" min="0.1" max="300" step="any" value="1"></label>
               <button id="sequence-add-delay" class="button secondary" type="button">Add delay</button>
             </div>
             <fieldset class="action-picker span-2">
@@ -299,112 +332,122 @@
         <section class="tab-panel" id="panel-vision" data-mode="s2" role="tabpanel" aria-labelledby="tab-vision" hidden>
           <div class="section-heading vision-heading">
             <div>
-              <h2>RGB-D perception</h2>
-              <p>OpenCV segmentation and 3D deprojection</p>
+              <h2>Pick with vision</h2>
             </div>
-            <span id="vision-status" class="vision-status waiting"><span class="status-dot paused" aria-hidden="true"></span> Waiting</span>
+            <span id="vision-status" class="vision-status waiting" hidden><span class="status-dot paused" aria-hidden="true"></span> Waiting</span>
           </div>
 
-          <div class="vision-flow" aria-label="Perception coordinate chain">
-            <span>Pixel</span><span aria-hidden="true">→</span><span>Camera 3D</span><span aria-hidden="true">→</span><span>Robot base</span>
+          <div class="s2-toolbar">
+            <button type="button" class="button primary" id="vision-enable">Activate object</button>
+            <button type="button" class="button secondary" id="vision-random" hidden>Random pose</button>
+            <button type="button" class="button secondary" id="vision-freeze">Freeze image</button>
           </div>
-
-          <div class="vision-metrics" aria-live="polite">
-            <section class="metric-block">
-              <h3>Image point</h3>
-              <dl>
-                <div><dt>u</dt><dd id="vision-pixel-u">--</dd></div>
-                <div><dt>v</dt><dd id="vision-pixel-v">--</dd></div>
-                <div><dt>Depth</dt><dd id="vision-depth">-- m</dd></div>
-              </dl>
-            </section>
-            <section class="metric-block">
-              <h3>Camera frame</h3>
-              <dl>
-                <div><dt>X</dt><dd id="vision-camera-x">-- m</dd></div>
-                <div><dt>Y</dt><dd id="vision-camera-y">-- m</dd></div>
-                <div><dt>Z</dt><dd id="vision-camera-z">-- m</dd></div>
-              </dl>
-            </section>
-            <section class="metric-block">
-              <h3>Robot-base frame</h3>
-              <dl>
-                <div><dt>X</dt><dd id="vision-base-x">-- m</dd></div>
-                <div><dt>Y</dt><dd id="vision-base-y">-- m</dd></div>
-                <div><dt>Z</dt><dd id="vision-base-z">-- m</dd></div>
-              </dl>
-            </section>
+          <div id="vision-calibration-lock" class="calibration-lock" hidden>
+            <span>Camera calibration is required to calculate robot coordinates.</span>
+            <button type="button" class="button secondary" id="vision-calibrate">Go to Calibration</button>
           </div>
-
-          <details class="vision-details">
-            <summary>Camera model</summary>
-            <div class="camera-model-grid">
-              <span>fx <strong id="vision-fx">--</strong></span>
-              <span>fy <strong id="vision-fy">--</strong></span>
-              <span>cx <strong id="vision-cx">--</strong></span>
-              <span>cy <strong id="vision-cy">--</strong></span>
+          <section id="vision-grasp" class="grasp-card" aria-labelledby="vision-grasp-title" hidden>
+            <h3 id="vision-grasp-title">Grasp pose <small>Robot base</small></h3>
+            <dl class="grasp-values" hidden>
+              <div><dt>X</dt><dd></dd></div>
+              <div><dt>Y</dt><dd></dd></div>
+              <div><dt>Z</dt><dd></dd></div>
+              <div><dt>Roll</dt><dd></dd></div>
+              <div><dt>Pitch</dt><dd></dd></div>
+              <div><dt>Yaw</dt><dd></dd></div>
+            </dl>
+            <p id="vision-grasp-note" role="status"></p>
+            <details id="vision-approach">
+              <summary>Grasp steps</summary>
+              <table class="grasp-steps">
+                <thead><tr><th scope="col">Step</th><th scope="col">Command</th></tr></thead>
+                <tbody id="vision-approach-note"></tbody>
+              </table>
+            </details>
+          </section>
+          <details class="vision-details" id="vision-measurements">
+            <summary>Camera measurements</summary>
+            <div class="vision-metrics" aria-live="polite">
+              <section class="metric-block">
+                <h3>Image point</h3>
+                <dl>
+                  <div><dt>u</dt><dd id="vision-pixel-u">-- px</dd></div>
+                  <div><dt>v</dt><dd id="vision-pixel-v">-- px</dd></div>
+                  <div><dt>Depth</dt><dd id="vision-depth">-- m</dd></div>
+                </dl>
+              </section>
+              <section class="metric-block">
+                <h3>Camera frame</h3>
+                <dl>
+                  <div><dt>X</dt><dd id="vision-camera-x">-- m</dd></div>
+                  <div><dt>Y</dt><dd id="vision-camera-y">-- m</dd></div>
+                  <div><dt>Z</dt><dd id="vision-camera-z">-- m</dd></div>
+                </dl>
+              </section>
+              <section class="metric-block" id="vision-base-frame" hidden>
+                <h3>Robot base frame</h3>
+                <dl>
+                  <div><dt>X</dt><dd id="vision-base-x">-- m</dd></div>
+                  <div><dt>Y</dt><dd id="vision-base-y">-- m</dd></div>
+                  <div><dt>Z</dt><dd id="vision-base-z">-- m</dd></div>
+                </dl>
+              </section>
             </div>
+            <details class="vision-details" id="vision-comparison" hidden>
+              <summary>Compare with simulated object centre</summary>
+              <output id="vision-centre"></output>
+            </details>
+            <details class="vision-details">
+              <summary>Camera model</summary>
+              <div class="camera-model-grid">
+                <span>fx <strong id="vision-fx">--</strong></span>
+                <span>fy <strong id="vision-fy">--</strong></span>
+                <span>cx <strong id="vision-cx">--</strong></span>
+                <span>cy <strong id="vision-cy">--</strong></span>
+              </div>
+            </details>
           </details>
-
-          <form id="vision-form" class="vision-form">
-            <fieldset>
-              <legend>HSV segmentation</legend>
-              <label>H min<input name="h_min" type="number" min="0" max="179" step="1" required></label>
-              <label>H max<input name="h_max" type="number" min="0" max="179" step="1" required></label>
-              <label>S min<input name="s_min" type="number" min="0" max="255" step="1" required></label>
-              <label>V min<input name="v_min" type="number" min="0" max="255" step="1" required></label>
-              <label>Min area<input name="min_area" type="number" min="1" max="100000" step="10" required></label>
-            </fieldset>
-            <div class="vision-form-actions">
-              <button id="vision-reset" class="button secondary" type="button">Restore defaults</button>
-              <button class="button primary" type="submit">Apply thresholds</button>
-            </div>
-          </form>
         </section>
 
         <section class="tab-panel" id="panel-calibration" data-mode="s2" role="tabpanel" aria-labelledby="tab-calibration" hidden>
           <div class="section-heading vision-heading">
             <div>
               <h2>Camera calibration</h2>
-              <p>Record paired robot and virtual ChArUco observations</p>
             </div>
             <span id="calibration-status-badge" class="code-lab-badge">Ready</span>
           </div>
 
-          <div class="calibration-intro">
-            <div class="calibration-board-preview" aria-label="Virtual ChArUco board preview">
-              <img class="charuco-board" src="/api/calibration/board.png" alt="The exact 7 by 5 ChArUco calibration board">
-              <strong>Gripper-mounted ChArUco board</strong>
-              <span>7 × 5 · DICT_5X5_1000 · 35 / 26 mm</span>
-            </div>
-            <div class="calibration-explanation">
-              <strong>Browser exercise</strong>
-              <p>The board is fixed at the front of the gripper. Each accepted observation pairs the reached TCP pose with the same board face seen by the virtual D435.</p>
-              <div class="calibration-count"><strong id="calibration-sample-count">0 / 18</strong><span>accepted observations</span></div>
-              <div id="calibration-detection-status" class="calibration-detection-status" role="status" aria-live="polite">
-                <span class="detection-status-dot" aria-hidden="true"></span>
-                <strong>Camera detection</strong><span>Enable ChArUco detection in the D435 RGB view.</span>
-              </div>
-            </div>
+          <div class="s2-toolbar calibration-controls">
+            <label class="calibration-home-option" title="When off, return Home only at the end. When on, return after each accepted capture.">
+              <span id="calibration-home-label">Return Home after each pose</span>
+              <input id="calibration-home-each" type="checkbox" role="switch" aria-labelledby="calibration-home-label" autocomplete="off">
+            </label>
+            <button id="capture-auto" class="button secondary" type="button" hidden>Auto capture</button>
           </div>
 
+          <div class="calibration-count" role="status">
+            <strong id="calibration-sample-count">0 / 20</strong><span>accepted</span>
+            <span id="calibration-position">Candidate — / 28</span>
+          </div>
+          <progress id="capture-progress" value="0" max="20" aria-label="Accepted observations"></progress>
           <div class="calibration-step-grid">
             <section class="calibration-card">
               <span class="calibration-step-number">1</span>
-              <div><h3>Choose a pose</h3><p id="calibration-candidate-text">Select the next safe robot pose.</p></div>
+              <div><h3>Position the board</h3><p id="calibration-candidate-text">Show the orange target.</p></div>
               <div class="calibration-actions">
                 <button id="calibration-next" class="button secondary" type="button">Show next pose</button>
+                <button id="calibration-skip" class="button secondary" type="button" hidden>Skip pose</button>
                 <button id="calibration-move" class="button primary" type="button" data-manual-motion disabled>Move to pose</button>
               </div>
             </section>
             <section class="calibration-card">
               <span class="calibration-step-number">2</span>
-              <div><h3>Capture observation</h3><p id="calibration-capture-status">Wait for the robot and D435 frame.</p></div>
+              <div><h3>Record the image</h3><p id="calibration-capture-status">Wait for the green outline.</p></div>
               <button id="calibration-capture" class="button primary calibration-capture-button" type="button" disabled>Capture observation</button>
             </section>
             <section class="calibration-card">
               <span class="calibration-step-number">3</span>
-              <div><h3>Compute and verify</h3><p>Use at least 12 poses. The recommended route contains 18.</p></div>
+              <div><h3>Compute and verify</h3><p id="calibration-requirements">Minimum: 15 observations. Aim for 20.</p></div>
               <div class="calibration-actions">
                 <button id="calibration-compute" class="button secondary" type="button" disabled>Compute calibration</button>
                 <button id="calibration-validate" class="button secondary" type="button" disabled>Validate</button>
@@ -416,72 +459,205 @@
             <strong>Ready</strong><span>Show the first pose to begin.</span>
           </div>
           <div class="calibration-results">
-            <div><span>Reference frame</span><strong id="calibration-reference">--</strong></div>
-            <div><span>Computed frame</span><strong id="calibration-estimate">--</strong></div>
-            <div><span>Validation</span><strong id="calibration-validation">--</strong></div>
+            <strong id="calibration-validation" hidden></strong>
             <div class="calibration-result-actions">
-              <button id="calibration-apply" class="button success-button" type="button" disabled>Apply simulated result</button>
-              <button id="calibration-restore" class="button secondary" type="button">Restore reference</button>
+              <button id="calibration-apply" class="button success-button" type="button" hidden disabled>Apply simulated result</button>
+              <button id="calibration-restore" class="button secondary" type="button" aria-haspopup="dialog">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="7" width="10" height="8" rx="1.5"/><path d="M5 7V4a3 3 0 0 1 6 0v3M8 10v2"/></svg>
+                Use reference calibration
+              </button>
               <button id="calibration-reset" class="button secondary" type="button">Reset exercise</button>
             </div>
           </div>
+          <details class="vision-details" id="capture-review" hidden>
+            <summary>Review captured images</summary>
+            <div id="capture-list" class="s2-toolbar"></div>
+            <img id="capture-image" hidden alt="Captured board with detected corners">
+          </details>
+          <details class="vision-details">
+            <summary>Board and camera details</summary>
+            <div class="calibration-board-preview">
+              <img class="charuco-board" src="/api/calibration/board.png" alt="7 by 5 ChArUco board">
+              <strong>ChArUco · 7 × 5 · DICT_5X5_1000</strong>
+              <span>Square: 35 mm · Marker: 26 mm</span>
+            </div>
+            <div id="calibration-detection-status" class="calibration-detection-status">
+              <span class="detection-status-dot" aria-hidden="true"></span>
+              <strong>Camera detection</strong><span></span>
+            </div>
+          </details>
+          <details class="vision-details" id="calibration-matrices" hidden>
+            <summary>Camera → robot base · 4 × 4 (m)</summary>
+            <pre id="capture-matrix"></pre>
+          </details>
         </section>
 
         <section class="tab-panel" id="panel-code-lab" data-mode="s2" role="tabpanel" aria-labelledby="tab-code-lab" hidden>
-          <div class="section-heading vision-heading">
-            <div>
-              <h2>Code Lab</h2>
-              <p>Build the perception pipeline one function at a time</p>
-            </div>
-            <span class="code-lab-badge">S2 exercise</span>
+          <div class="lab-heading">
+            <h2 id="lab-title">Vision Lab</h2>
+            <span class="code-lab-badge" id="code-lab-progress" hidden>0 / 6 passed</span>
+            <button type="button" class="button ghost" id="lab-advanced">Advanced Python</button>
           </div>
-          <div class="code-lab-layout">
-            <aside class="code-lab-task-list" id="code-lab-task-list" aria-label="Code Lab tasks"></aside>
+          <section id="vision-lab" aria-labelledby="lab-title">
+            <nav id="lab-steps" aria-label="Vision Lab steps"></nav>
+            <h3 id="lab-question"></h3>
+            <div id="lab-start" class="lab-card">
+              <p id="lab-prerequisite" role="status"></p>
+              <button id="lab-begin" class="button primary" type="button">Take an image</button>
+            </div>
+            <div id="lab-exercise" hidden>
+              <p id="lab-goal"></p>
+              <div id="lab-calibration" class="lab-card" hidden>
+                <div class="lab-alignment">
+                  <div class="lab-key"><span class="lab-reference">Simulated point</span><span class="lab-shifted">Your estimate</span></div>
+                  <div id="lab-distance">3D error <output for="lab-correction-x lab-correction-y lab-correction-z" id="lab-error-mm">—</output></div>
+                </div>
+                <label class="lab-slider" for="lab-correction-x">X correction <output for="lab-correction-x"></output>
+                  <input type="range" id="lab-correction-x" min="-100" max="100" step="1" value="0">
+                </label>
+                <label class="lab-slider" for="lab-correction-y">Y correction <output for="lab-correction-y"></output>
+                  <input type="range" id="lab-correction-y" min="-100" max="100" step="1" value="0">
+                </label>
+                <label class="lab-slider" for="lab-correction-z">Z correction <output for="lab-correction-z"></output>
+                  <input type="range" id="lab-correction-z" min="-100" max="100" step="1" value="0">
+                </label>
+                <p>Use both views: X–Y shows the point from above, X–Z from the side. Your calibration stays unchanged.</p>
+              </div>
+              <div id="lab-image" class="lab-card" hidden>
+                <div id="lab-photo">
+                  <div id="lab-photo-frame">
+                    <svg id="lab-crop" xmlns="http://www.w3.org/2000/svg" aria-label="Zoomed D435 image of the box">
+                      <image id="lab-rgb"></image>
+                      <polygon id="lab-outline" fill="none" stroke="white" stroke-width="1"></polygon>
+                      <rect id="lab-bounds" fill="none" stroke="#ff5295" stroke-dasharray="4 2" stroke-width="1.5"></rect>
+                      <circle id="lab-centroid" r="2.7" fill="#ffda32" stroke="#1b2435" stroke-width=".8"></circle>
+                      <path id="lab-cross" d="M-7 0H-2 M2 0H7 M0 -7V-2 M0 2V7" stroke="#45cdff" stroke-width="1.7"></path>
+                    </svg>
+                    <div id="lab-edges" hidden>
+                      <span class="edge-left">Left <strong></strong></span>
+                      <span class="edge-right">Right <strong></strong></span>
+                      <span class="edge-top">Top <strong></strong></span>
+                      <span class="edge-bottom">Bottom <strong></strong></span>
+                    </div>
+                  </div>
+                </div>
+                <div id="lab-detection">
+                  <div class="lab-key"><span class="lab-box">Box</span><span class="lab-contour">Contour</span><span class="lab-surface">Centroid</span></div>
+                  <div class="lab-pair">
+                    <label class="field">u (px)<input id="lab-u" type="number" step="any" min="0" required></label>
+                    <label class="field">v (px)<input id="lab-v" type="number" step="any" min="0" required></label>
+                  </div>
+                  <p id="lab-difference"></p>
+                </div>
+                <div id="lab-localisation" hidden>
+                  <p id="lab-depth">Click a pixel inside the white outline.</p>
+                  <button type="button" id="lab-centre-pixel" class="button secondary">Use centroid</button>
+                  <div id="lab-points" hidden>
+                    <p>Camera frame (X, Y, Z) <strong id="lab-camera"></strong></p>
+                    <button id="lab-transform" class="button secondary" type="button">Transform to robot frame</button>
+                    <p id="lab-base-row" hidden>Robot frame (X, Y, Z) <strong id="lab-base"></strong></p>
+                  </div>
+                </div>
+              </div>
+              <div id="lab-manipulation" class="lab-card" hidden>
+                <div id="lab-poses" role="group" aria-label="Manipulation steps">
+                  <button type="button" data-lab-pose="pregrasp" aria-pressed="true">Pre-grasp</button>
+                  <button type="button" data-lab-pose="grasp" aria-pressed="false">Grasp</button>
+                  <button type="button" data-lab-pose="lift" aria-pressed="false">Lift</button>
+                </div>
+                <p id="lab-pose-note"></p>
+                <div id="lab-position">
+                  <div class="lab-key"><span class="lab-ghost">Gripper origin</span><span class="lab-reference">Target</span><span class="lab-centre">Box centre</span></div>
+                  <label class="lab-slider">X <output for="lab-position-x"></output>
+                    <input type="range" id="lab-position-x" min="300" max="800" step="1" value="455">
+                    <span class="lab-direction"></span>
+                  </label>
+                  <label class="lab-slider">Y <output for="lab-position-y"></output>
+                    <input type="range" id="lab-position-y" min="-400" max="400" step="1" value="0">
+                    <span class="lab-direction"></span>
+                  </label>
+                  <label class="lab-slider">Z <output for="lab-position-z"></output>
+                    <input type="range" id="lab-position-z" min="50" max="800" step="1" value="434">
+                    <span class="lab-direction"></span>
+                  </label>
+                </div>
+                <label id="lab-height" class="lab-slider" hidden>Lift height <output for="lab-lift"></output>
+                  <input type="range" id="lab-lift" min="10" max="250" step="5" value="20">
+                </label>
+                <div id="lab-run-steps" hidden></div>
+              </div>
+              <div class="lab-actions">
+                <button id="lab-check" type="button" class="button primary">Check</button>
+                <button id="lab-run-pick" type="button" class="button primary" hidden>Run manipulation</button>
+                <button id="lab-next" type="button" class="button primary" hidden>Next →</button>
+                <button id="lab-reset-pick" type="button" class="button secondary" hidden>Reset</button>
+                <button id="lab-hint" type="button" class="button secondary" aria-expanded="false">Hint</button>
+              </div>
+              <p id="lab-feedback" class="vision-challenge-status" role="status" hidden></p>
+              <p id="lab-help" hidden></p>
+            </div>
+          </section>
+          <div class="code-lab-layout" hidden>
+            <aside class="code-lab-task-list" id="code-lab-task-list" aria-label="Advanced Python tasks"></aside>
             <section id="code-lab-editor" class="code-lab-editor" aria-live="polite"></section>
           </div>
-          <div class="code-lab-next-stage" aria-label="Next stage">
-            <span>Next stage</span>
-            <strong>After the six coding tasks</strong>
-          </div>
           <section class="vision-challenge" id="vision-challenge" aria-labelledby="vision-challenge-title" hidden>
-            <div class="vision-challenge-heading">
+            <div class="vision-challenge-heading" id="advanced-challenge-heading">
               <div>
-                <span class="action-kind">Final challenge</span>
-                <h3 id="vision-challenge-title">Vision-guided pick and place</h3>
-                <p>Use the virtual camera observation and your passed functions to compute a robot-base target. Then prepare the actions, build the sequence, run it, and submit your TP.</p>
+                <h3 id="vision-challenge-title">Final task · Pick and place</h3>
               </div>
-              <span class="code-lab-badge">Object only</span>
+              <button type="button" id="vision-back" class="button secondary">Exercises</button>
+            </div>
+            <div id="lab-application" hidden>
+              <p>Move the box to a new starting point, then let the camera find it again.</p>
+              <button type="button" class="button secondary" id="lab-random">Random pose</button>
             </div>
             <div class="vision-challenge-grid">
               <fieldset>
-                <legend>Teaching object grasp model</legend>
-                <label>TCP offset X (mm)<input id="vision-offset-x" type="number" step="1" value="-118"></label>
-                <label>TCP offset Y (mm)<input id="vision-offset-y" type="number" step="1" value="0"></label>
-                <label>TCP offset Z (mm)<input id="vision-offset-z" type="number" step="1" value="-68"></label>
-              </fieldset>
-              <fieldset>
-                <legend>Destination offset</legend>
+                <legend>Object displacement · base frame</legend>
                 <label>X (mm)<input id="vision-place-x" type="number" step="1" value="0"></label>
                 <label>Y (mm)<input id="vision-place-y" type="number" step="1" value="-150"></label>
-                <label>Z (mm)<input id="vision-place-z" type="number" step="1" value="0"></label>
+                <label>Z (mm) · Auto<input id="vision-place-z" type="number" step="any" value="0" readonly></label>
               </fieldset>
-              <fieldset>
-                <legend>Submission</legend>
-                <label>Student name<input id="vision-student-name" type="text" maxlength="80" placeholder="Name and group" autocomplete="name"></label>
-                <p class="parameter-note">No human-pose task is used here. Protection zones and the server motion checks remain active.</p>
-              </fieldset>
+              <details class="vision-details" id="advanced-grasp">
+                <summary>Adjust grasp (optional)</summary>
+                <fieldset>
+                  <legend>Grasp adjustment · base frame</legend>
+                  <label>X (mm)<input id="vision-offset-x" type="number" step="1" value="0"></label>
+                  <label>Y (mm)<input id="vision-offset-y" type="number" step="1" value="0"></label>
+                  <label>Z (mm)<input id="vision-offset-z" type="number" step="1" value="0"></label>
+                </fieldset>
+              </details>
             </div>
             <div class="vision-challenge-actions">
-              <button id="vision-build-target" class="button primary" type="button">Build target from my functions</button>
-              <button id="vision-prepare-actions" class="button secondary" type="button" disabled>Prepare pick-and-place actions</button>
-              <button id="vision-submit" class="button success-button" type="button" disabled>Submit TP</button>
+              <button id="vision-build-target" class="button primary" type="button">Detect &amp; preview</button>
+              <button id="vision-prepare-actions" class="button secondary" type="button" hidden disabled>Save sequence</button>
+            </div>
+            <div class="lab-key" id="vision-preview-key" hidden>
+              <span class="vision-start">Starting position</span>
+              <span class="vision-destination">Destination</span>
             </div>
             <div id="vision-challenge-status" class="vision-challenge-status" aria-live="polite">
-              <strong>Ready for the final challenge</strong>
-              <span>Pass the six functions, then build and qualify a target.</span>
+              <strong>Complete the exercises to begin</strong>
+              <span>Check each answer, then preview the path.</span>
             </div>
-            <div id="vision-target-summary" class="vision-target-summary" hidden></div>
+            <details class="vision-details" id="vision-path-details" hidden>
+              <summary>Path coordinates</summary>
+              <div id="vision-target-summary" class="vision-target-summary"></div>
+            </details>
+            <div id="vision-submission" class="vision-submit-row" hidden>
+              <label class="field">Name and group<input id="vision-student-name" type="text" maxlength="80" autocomplete="name"></label>
+              <button id="vision-submit" class="button success-button" type="button" disabled>Submit TP</button>
+            </div>
           </section>
+          <div id="lab-resources" hidden>
+            <details class="vision-details" id="lab-python">
+              <summary>View Python code</summary>
+              <pre></pre>
+            </details>
+            <button class="button ghost" id="lab-restart" type="button">Restart lab</button>
+          </div>
+          <button type="button" id="lab-instructor" aria-haspopup="dialog" aria-controls="lab-instructor-dialog">Instructor</button>
         </section>
 
         <section class="tab-panel" id="panel-object" role="tabpanel" aria-labelledby="tab-object" hidden>
@@ -502,7 +678,7 @@
               <label>Pitch<input data-object-input="pitch" type="number" step="any" required></label>
               <label>Yaw<input data-object-input="yaw" type="number" step="any" required></label>
             </fieldset>
-            <p class="parameter-note span-2">Open the gripper before changing the object. Position is the object center; after applying, MuJoCo lets unsupported poses settle under gravity.</p>
+            <p class="parameter-note span-2">Open the gripper before moving the object.</p>
             <div class="sequence-form-actions span-2">
               <button id="object-reset" class="button secondary" type="button" data-manual-motion>Restore default</button>
               <button class="button primary" type="submit" data-manual-motion>Apply object pose</button>
@@ -512,7 +688,7 @@
 
         <section class="tab-panel" id="panel-zones" role="tabpanel" aria-labelledby="tab-zones" hidden>
           <div class="section-heading">
-            <div><h2>Restricted zones</h2><p>The tool center point (TCP) cannot enter active zones.</p></div>
+            <div><h2>Restricted zones</h2><p id="zone-coverage">Keep the entire gripper outside red zones. Place objects on flat tops.</p></div>
           </div>
           <form id="zone-form" class="editor-form zone-form">
             <label class="field span-2">Name<input name="name" type="text" maxlength="60" placeholder="Rear fixture" required></label>
@@ -550,7 +726,7 @@
               <div id="zone-envelope-options" class="coordinate-group span-3" hidden>
                 <label>Thickness (cm)<input name="envelope_thickness" type="number" min="0.1" max="200" step="0.1" value="10" required disabled></label>
                 <label>Speed limit (cm/s)<input name="envelope_speed" type="number" min="0.1" max="10" step="0.1" value="5" required disabled></label>
-                <p class="parameter-note span-3">The blue region slows the tool. The inner zone still blocks motion.</p>
+                <p class="parameter-note span-3">Blue limits gripper speed. Red blocks motion.</p>
               </div>
             </fieldset>
             <div class="zone-editor-feedback span-3" aria-live="polite">
@@ -570,6 +746,36 @@
       </div>
     </section>
   </main>
+
+  <dialog id="lab-instructor-dialog" class="joint-dial-dialog" aria-labelledby="lab-instructor-title">
+    <form id="lab-instructor-form" autocomplete="off">
+      <h2 id="lab-instructor-title">Instructor</h2>
+      <label class="field" id="lab-instructor-field">Instructor PIN
+        <input id="lab-instructor-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="4 digits" autocomplete="off" required autofocus>
+      </label>
+      <p id="lab-instructor-error" role="alert" hidden></p>
+      <pre id="lab-instructor-notes" aria-live="polite" hidden></pre>
+      <div class="button-group">
+        <button type="button" class="button secondary" id="lab-instructor-close">Close</button>
+        <button type="button" class="button primary" id="lab-instructor-fill" hidden>Fill answer</button>
+        <button type="submit" class="button primary" id="lab-instructor-submit">Continue</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="reference-dialog" class="joint-dial-dialog" aria-labelledby="reference-title">
+    <form id="reference-form" autocomplete="off">
+      <h2 id="reference-title">Use reference calibration</h2>
+      <label class="field">Instructor PIN
+        <input id="reference-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="4 digits" autocomplete="off" required autofocus>
+      </label>
+      <p id="reference-error" role="alert" hidden></p>
+      <div class="button-group">
+        <button id="reference-cancel" class="button secondary" type="button">Cancel</button>
+        <button id="reference-submit" class="button primary" type="submit">Use reference</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="joint-dial-dialog" class="joint-dial-dialog" aria-labelledby="joint-dial-title">
     <div class="dial-card">
@@ -598,6 +804,8 @@
 
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
   <script src="/static/code_lab.js" defer></script>
+  <script src="/static/vision_lab.js" defer></script>
+  <script src="/static/s2.js" defer></script>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

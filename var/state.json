@@ -98,7 +98,7 @@
       "id": "demo-pick-descend",
       "name": "Demo - Approach robot-side face",
       "position": [
-        0.532,
+        0.485,
         0.0,
         0.07175
       ],
@@ -113,7 +113,7 @@
     },
     {
       "duration": 2,
-      "gripper": 0.35,
+      "gripper": 0.42,
       "id": "demo-pick-close",
       "name": "Demo - Grasp object",
       "type": "gripper"
@@ -121,12 +121,12 @@
     {
       "bezier_controls": [
         [
-          0.532,
+          0.485,
           0.0,
           0.25
         ],
         [
-          0.532,
+          0.485,
           -0.15,
           0.25
         ]
@@ -135,7 +135,7 @@
       "id": "demo-pick-lift",
       "name": "Demo - Smooth carry right",
       "position": [
-        0.532,
+        0.485,
         -0.15,
         0.07175
       ],
@@ -160,11 +160,11 @@
         [
           0.43,
           -0.15,
-          0.20
+          0.2
         ],
         [
           0.43,
-          0.0,
+          -0.15,
           0.36
         ]
       ],
@@ -199,6 +199,128 @@
       ],
       "name": "Demo - Return home",
       "type": "joint"
+    },
+    {
+      "duration": 0.8,
+      "gripper": 0,
+      "id": "tp2-open",
+      "name": "TP2 - Open gripper",
+      "type": "gripper"
+    },
+    {
+      "duration": 2,
+      "id": "tp2-pregrasp",
+      "name": "TP2 - Pre-grasp",
+      "position": [
+        0.435,
+        0.1,
+        0.072
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 2,
+      "id": "tp2-pick",
+      "name": "TP2 - Approach (+100 mm X)",
+      "position": [
+        0.535,
+        0.1,
+        0.072
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 0.8,
+      "gripper": 1.0,
+      "id": "tp2-close",
+      "name": "TP2 - Close gripper",
+      "type": "gripper"
+    },
+    {
+      "duration": 2,
+      "id": "tp2-above-pick",
+      "name": "TP2 - Lift (+120 mm Z)",
+      "position": [
+        0.535,
+        0.1,
+        0.192
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 2,
+      "id": "tp2-above-place",
+      "name": "TP2 - Transfer (-150 mm Y)",
+      "position": [
+        0.535,
+        -0.05,
+        0.192
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 2,
+      "id": "tp2-place",
+      "name": "TP2 - Place (-120 mm Z)",
+      "position": [
+        0.535,
+        -0.05,
+        0.072
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
+    },
+    {
+      "duration": 2,
+      "id": "tp2-retreat",
+      "name": "TP2 - Retreat (-100 mm X)",
+      "position": [
+        0.435,
+        -0.05,
+        0.072
+      ],
+      "quaternion": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "smooth": true,
+      "type": "cartesian"
     }
   ],
   "sequences": [
@@ -254,6 +376,77 @@
         },
         {
           "action_id": "demo-return-home",
+          "type": "action"
+        }
+      ]
+    },
+    {
+      "action_ids": [
+        "__home__",
+        "tp2-open",
+        "tp2-pregrasp",
+        "tp2-pick",
+        "tp2-close",
+        "tp2-above-pick",
+        "tp2-above-place",
+        "tp2-place",
+        "tp2-open",
+        "tp2-retreat",
+        "__home__"
+      ],
+      "id": "tp2-vision-pick-place",
+      "name": "TP2 - Vision pick and place (-150 mm Y)",
+      "steps": [
+        {
+          "action_id": "__home__",
+          "type": "action"
+        },
+        {
+          "action_id": "tp2-open",
+          "type": "action"
+        },
+        {
+          "action_id": "tp2-pregrasp",
+          "type": "action"
+        },
+        {
+          "action_id": "tp2-pick",
+          "type": "action"
+        },
+        {
+          "action_id": "tp2-close",
+          "type": "action"
+        },
+        {
+          "seconds": 0.35,
+          "type": "delay"
+        },
+        {
+          "action_id": "tp2-above-pick",
+          "type": "action"
+        },
+        {
+          "action_id": "tp2-above-place",
+          "type": "action"
+        },
+        {
+          "action_id": "tp2-place",
+          "type": "action"
+        },
+        {
+          "action_id": "tp2-open",
+          "type": "action"
+        },
+        {
+          "seconds": 0.35,
+          "type": "delay"
+        },
+        {
+          "action_id": "tp2-retreat",
+          "type": "action"
+        },
+        {
+          "action_id": "__home__",
           "type": "action"
         }
       ]
