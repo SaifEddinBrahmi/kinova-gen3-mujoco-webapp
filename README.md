@@ -30,47 +30,54 @@ py -3.10 -m venv .venv
 
 If the first command fails, stop and run `py --list`. If Python 3.10 is missing, install **Python 3.10 (64-bit)** before trying again.
 
-### 3. Start TP2 with the saved demo
+### 3. Choose a session
 
-```powershell
-.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role instructor
-```
+Go to [TP1: Robot motion](#tp1-robot-motion) or [TP2: Vision](#tp2-vision).
+Run **one** command, keep PowerShell open and click the link for your role on the same PC.
+Press **Ctrl+C** in PowerShell before switching sessions.
 
-Keep PowerShell open and visit **<http://127.0.0.1:8090/>** on the same PC.
-This demo uses saved positions, so you can run it before calibration.
+- **Instructor** includes the saved demos.
+- **Student** starts with **Home** only. Each TP saves your work separately on this PC.
 
-1. Click **Object → Activate object**. Keep the default position.
-2. Open **Sequences** and click **Execute** next to **TP2 - Vision pick and place (-150 mm Y)**.
-3. Watch the robot move the box 15 cm to the right and return Home.
+## TP1: Robot motion
 
-To repeat, click **Object → Restore default** first.
-To stop, press **Ctrl+C** in PowerShell. Next time, skip the installation.
-
-## Other Windows sessions
-
-Stop the previous session with **Ctrl+C**, then run **one** command below.
-
-**TP1 · Instructor** — <http://127.0.0.1:8090/>
+**Instructor** — <http://127.0.0.1:8090/>
 
 ```powershell
 .\.venv\Scripts\python.exe .\app\server.py --mode s1 --role instructor
 ```
 
-Activate the object, then run **Demo - Side pick and place 15 cm right** in **Sequences**.
+1. Click **Object → Activate object**. Keep the default position.
+2. Open **Sequences** and click **Execute** next to **Demo - Side pick and place 15 cm right**.
+3. To repeat the demo, click **Object → Restore default** first.
 
-**TP2 · Student** — <http://127.0.0.1:8101/>
-
-```powershell
-.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role student
-```
-
-**TP1 · Student** — <http://127.0.0.1:8101/>
+**Student** — <http://127.0.0.1:8101/>
 
 ```powershell
 .\.venv\Scripts\python.exe .\app\server.py --mode s1 --role student
 ```
 
-Students start with **Home** only. Each TP saves their work separately on this PC.
+## TP2: Vision
+
+**Instructor** — <http://127.0.0.1:8090/>
+
+```powershell
+.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role instructor
+```
+
+This demo uses saved positions, so you can run it before calibration.
+
+1. Click **Object → Activate object**. Keep the default position.
+2. Open **Sequences** and click **Execute** next to **TP2 - Vision pick and place (-150 mm Y)**.
+3. To repeat the demo, click **Object → Restore default** first.
+
+**Student** — <http://127.0.0.1:8101/>
+
+```powershell
+.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role student
+```
+
+---
 
 <details>
 <summary>Linux · Bash</summary>
@@ -82,13 +89,19 @@ python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
 ```
 
-Start the TP2 demo and open <http://127.0.0.1:8090/>:
+**TP1: Robot motion** — <http://127.0.0.1:8090/>
+
+```bash
+./.venv/bin/python app/server.py --mode s1 --role instructor
+```
+
+**TP2: Vision** — <http://127.0.0.1:8090/>
 
 ```bash
 ./.venv/bin/python app/server.py --mode s2 --role instructor
 ```
 
-Use `--mode s1` for TP1 or `--role student` for the student view at <http://127.0.0.1:8101/>.
+For either TP, replace `--role instructor` with `--role student` and open <http://127.0.0.1:8101/>.
 
 </details>
 
