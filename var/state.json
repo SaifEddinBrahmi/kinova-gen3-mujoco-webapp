@@ -98,7 +98,7 @@
       "id": "demo-pick-descend",
       "name": "Demo - Approach robot-side face",
       "position": [
-        0.532,
+        0.485,
         0.0,
         0.07175
       ],
@@ -113,7 +113,7 @@
     },
     {
       "duration": 2,
-      "gripper": 0.35,
+      "gripper": 0.42,
       "id": "demo-pick-close",
       "name": "Demo - Grasp object",
       "type": "gripper"
@@ -121,12 +121,12 @@
     {
       "bezier_controls": [
         [
-          0.532,
+          0.485,
           0.0,
           0.25
         ],
         [
-          0.532,
+          0.485,
           -0.15,
           0.25
         ]
@@ -135,7 +135,7 @@
       "id": "demo-pick-lift",
       "name": "Demo - Smooth carry right",
       "position": [
-        0.532,
+        0.485,
         -0.15,
         0.07175
       ],
@@ -160,11 +160,11 @@
         [
           0.43,
           -0.15,
-          0.20
+          0.2
         ],
         [
           0.43,
-          0.0,
+          -0.15,
           0.36
         ]
       ],
