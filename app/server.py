@@ -6,11 +6,17 @@ JSON API (all request bodies and successful non-frame responses are JSON):
   GET  /api/mode                          -> active classroom mode
   GET  /api/frame (also /api/frame.jpg)   -> image/jpeg (503 until available)
   GET  /api/frame/axes.jpg                -> workspace JPEG with robot-base axes
+  GET  /api/frame/camera[-axes].jpg       -> S2 workspace with floating D435 housing
+  GET  /api/frame/poses[-axes].jpg        -> S2 pick and place preview
+  GET  /api/frame/trajectory[-axes].jpg   -> same preview with the planned tool path
   GET  /api/perception                    -> virtual RGB-D detection result
+  GET  /api/perception/detection.json     -> paired RGB frame and overlay geometry
   GET  /api/perception/{view}             -> rgb/depth/mask/detection image
   PATCH /api/perception/config            -> update OpenCV HSV thresholds
   GET  /api/calibration                    -> virtual ChArUco calibration state
   GET  /api/calibration/board.png          -> the exact printed ChArUco target
+  GET  /api/calibration/target.jpg         -> RGB with the current pose cue
+  GET  /api/calibration/overlay.jpg        -> pose cue plus detected markers
   POST /api/calibration/{step}             -> run a calibration exercise step
   POST /api/reset | /api/stop             -> state
   POST /api/home                          -> smooth motion to configured home
@@ -28,6 +34,7 @@ JSON API (all request bodies and successful non-frame responses are JSON):
        use position:[3], quaternion?:[4], gripper actions use gripper:0..1,
        and mc_rtc pick_place actions use pregrasp_position/grasp_position.
   GET|PUT|PATCH|DELETE /api/actions/{id}   -> action
+  POST /api/actions/{id}/copy              -> independent numbered copy (201)
   POST /api/actions/{id}/run|execute       -> state
 
   GET|POST /api/sequences                  -> {items:[sequence]} | sequence
@@ -35,9 +42,15 @@ JSON API (all request bodies and successful non-frame responses are JSON):
        {type:"delay",seconds:1.0},...]}. In kinematic mode, use
        action_id "__home__" for the built-in Home step.
   GET|PUT|PATCH|DELETE /api/sequences/{id} -> sequence
-  POST /api/sequences/{id}/run|execute     -> {started:id}
+  POST /api/sequences/{id}/copy            -> independent sequence and actions
+  POST /api/sequences/{id}/run|execute     -> {started:id}, optional {step_by_step:true}
+  POST /api/sequences/{id}/next            -> release one waiting step with {token}
   POST /api/cancel                         -> cancel sequence and hold
   POST /api/submissions                    -> save a completed TP submission
+  POST /api/code-lab/run                   -> test one guided Python/OpenCV task
+  POST /api/code-lab/pipeline              -> compose the passed Python tasks
+  POST /api/code-lab/exercise              -> preview or check a guided Vision Lab exercise
+  POST /api/code-lab/instructor            -> read one PIN-protected exercise reference
 
   GET|POST /api/zones                      -> {items:[zone]} | zone
   GET|POST|DELETE /api/zones/preview       -> temporary non-persistent zone
@@ -54,10 +67,13 @@ this directory are served for the standalone frontend, with index.html as root.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import mimetypes
+import os
 import re
+import secrets
 import signal
 import threading
 import time
@@ -69,10 +85,16 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 try:  # Support both `python server.py` and package-style imports.
+    from .vision_task import VisionTrial
+    from .lab_references import PYTHON_REFERENCES
+    from .code_lab import run_task as run_code_lab_task
     from .repository import HOME_ACTION_ID, KINDS, Repository, RepositoryError
     from .mc_rtc_backend import McRtcBackend, McRtcBridgeError
     from .simulator import MODEL_ASSETS, MotionRejected, Simulator
 except ImportError:
+    from vision_task import VisionTrial
+    from lab_references import PYTHON_REFERENCES
+    from code_lab import run_task as run_code_lab_task
     from repository import HOME_ACTION_ID, KINDS, Repository, RepositoryError
     from mc_rtc_backend import McRtcBackend, McRtcBridgeError
     from simulator import MODEL_ASSETS, MotionRejected, Simulator
@@ -83,6 +105,11 @@ STATIC_DIR = APP_ROOT / "frontend"
 DEFAULT_DATA = APP_ROOT / "var" / "state.json"
 BOARD_IMAGE = MODEL_ASSETS / "textures" / "charuco_7x5_35mm_26mm_dict5x5_1000_600dpi.png"
 LOGGER = logging.getLogger("kinova_webapp.server")
+
+
+def _pin_matches(value, expected: str) -> bool:
+    return (isinstance(value, str) and re.fullmatch(r"[0-9]{4}", value) is not None
+            and secrets.compare_digest(value, expected))
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -120,18 +147,30 @@ class ApiHandler(BaseHTTPRequestHandler):
         is_motion_request = (
             method in {"POST", "PATCH"} and parts and (
                 parts[0] in {"home", "jog", "gripper", "object", "speed", "targets", "reset"}
-                or parts == ["calibration", "move"]
+                or (parts[0] == "calibration" and parts[1:] != ["leave"])
+                or parts[0] == "perception"
+                or (parts[0] == "code-lab" and parts[1:] not in (["run"], ["instructor"]))
+                or parts == ["submissions"]
                 or (len(parts) == 3 and parts[0] in {"actions", "sequences"}
                     and parts[2] in {"run", "execute"})
             )
         )
-        if is_motion_request or (method == "POST" and parts in (["stop"], ["cancel"])):
+        # A running sequence resolves each action when its step starts.
+        # Serialize program edits with execution, including other browser tabs.
+        if method == "POST" and len(parts) == 3 and parts[0] == "sequences" and parts[2] == "next":
             with self.app.motion_lock:
-                if is_motion_request and self.app.sequence_status()["running"]:
+                return self._route(method, path)
+        program_edit = (method in {"POST", "PUT", "PATCH", "DELETE"}
+                        and parts[:1] in (["actions"], ["sequences"]) and not is_motion_request)
+        if program_edit or is_motion_request or (method == "POST" and parts in (["stop"], ["cancel"])):
+            with self.app.motion_lock:
+                history = self.app.sequence_status()
+                if program_edit and history["running"]:
+                    return self._error(HTTPStatus.CONFLICT, "Stop the sequence before editing actions or sequences.")
+                if is_motion_request and history["running"]:
                     return self._error(
                         HTTPStatus.CONFLICT, "Stop the running sequence before sending another motion command."
                     )
-                history = self.app.sequence_status()
                 if (not history["running"] and history["status"] != "idle" and
                         (parts == ["stop"] or (is_motion_request and parts[0] in
                          {"home", "jog", "gripper", "targets", "actions"}))):
@@ -148,7 +187,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             parts = [part for part in path.removeprefix("/api/").split("/") if part]
             if method == "GET" and parts == ["state"]:
                 state = self.app.simulator.state()
+                state.setdefault("backend", getattr(self.app.simulator, "backend_name", "kinematic"))
                 state["sequence"] = self.app.sequence_status()
+                state["zone_revision"] = self.app.repository.zone_revision
                 return self._json(HTTPStatus.OK, state)
             if method == "GET" and parts == ["mode"]:
                 state = self.app.simulator.state()
@@ -161,10 +202,82 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "perception_enabled": bool(state.get("perception_enabled", True)),
                     },
                 )
-            if method == "GET" and parts in (["frame"], ["frame.jpg"], ["frame", "axes.jpg"]):
-                frame = (
-                    self.app.simulator.frame(base_axes=True)
-                    if parts == ["frame", "axes.jpg"] else self.app.simulator.frame()
+            if parts[:1] == ["code-lab"] and not self.app.simulator.state().get("perception_enabled"):
+                return self._error(HTTPStatus.BAD_REQUEST, "Open S2 to use Vision Lab.")
+            if method == "POST" and parts == ["code-lab", "instructor"]:
+                body = self._body()
+                if not _pin_matches(body.get("pin"), self.app.lab_pin):
+                    return self._error(HTTPStatus.FORBIDDEN, "Incorrect instructor PIN.")
+                if "task_id" in body:
+                    reference = PYTHON_REFERENCES.get(str(body["task_id"]))
+                    if not reference:
+                        raise ValueError("Unknown Python exercise.")
+                    return self._json(HTTPStatus.OK, {"reference": reference})
+                # Keep the frozen image, mask and depth together during a concurrent capture.
+                with self.app.motion_lock:
+                    example = self.app.trial.lab.instructor_example(body)
+                return self._json(HTTPStatus.OK, example)
+            if method == "POST" and parts == ["code-lab", "run"]:
+                body = self._body()
+                return self._json(
+                    HTTPStatus.OK,
+                    run_code_lab_task(
+                        self.app.simulator,
+                        str(body.get("task_id", "")),
+                        str(body.get("source", "")),
+                        include_tests=bool(body.get("include_tests", True)),
+                        include_visual=bool(body.get("include_visual", False)),
+                    ),
+                )
+            if parts[:1] == ["code-lab"] and not isinstance(self.app.simulator, Simulator):
+                raise ValueError("Vision practice requires the kinematic simulator.")
+            if method == "POST" and parts == ["code-lab", "exercise"]:
+                return self._json(HTTPStatus.OK, self.app.trial.lab.exercise(self._body()))
+            if method == "POST" and parts == ["code-lab", "manipulation", "run"]:
+                actions = self.app.trial.manipulation_actions(self._body())
+                run_id = "lab-pick-" + uuid.uuid4().hex
+                self.app.start_sequence({"id": run_id, "name": "Vision Lab · Manipulation",
+                                         "action_ids": [HOME_ACTION_ID, *range(len(actions))]},
+                                        lab_actions=actions)
+                return self._json(HTTPStatus.OK, {"started": run_id})
+            if method == "POST" and parts == ["code-lab", "manipulation", "reset"]:
+                result = self.app.trial.lab.reset_manipulation(self._body().get("sample"))
+                self.app.reset_sequence_status()
+                self.app.trial.clear()
+                return self._json(HTTPStatus.OK, result)
+            if method == "POST" and parts == ["code-lab", "pipeline"]:
+                return self._json(HTTPStatus.OK, self.app.trial.build(self._body()))
+            if method == "POST" and parts == ["code-lab", "prepare"]:
+                return self._json(HTTPStatus.CREATED, self.app.trial.prepare(self._body()))
+            if method == "POST" and parts == ["code-lab", "clear"]:
+                self.app.trial.clear()
+                return self._json(HTTPStatus.OK, {"cleared": True})
+            if method == "GET" and parts == ["perception", "detection.json"]:
+                rgb, info = self.app.simulator.detection_frame()
+                if not rgb or not info.get("enabled"):
+                    return self._error(HTTPStatus.SERVICE_UNAVAILABLE, "Detection frame is not ready")
+                return self._json(HTTPStatus.OK, {"info": info, "rgb": base64.b64encode(rgb).decode("ascii")})
+            if method == "GET" and parts == ["perception", "snapshot"]:
+                info, frames, _ = self.app.simulator.vision_snapshot()
+                return self._json(HTTPStatus.OK, {"info": info, "frames": {
+                    name: base64.b64encode(frame).decode("ascii") for name, frame in frames.items() if frame
+                }})
+            if (method == "GET" and len(parts) == 2 and parts[0] == "frame"
+                    and parts[1] in ("lab.jpg", "lab-axes.jpg", "poses.jpg", "poses-axes.jpg",
+                                     "trajectory.jpg", "trajectory-axes.jpg")):
+                if not isinstance(self.app.simulator, Simulator):
+                    raise ValueError("Vision Lab requires the kinematic simulator.")
+                view = parts[1].removesuffix(".jpg").removesuffix("-axes")
+                frame = self.app.simulator.frame(show_camera=True, base_axes=parts[1].endswith("-axes.jpg"),
+                                                 preview=view)
+                if frame is None:
+                    return self._error(HTTPStatus.SERVICE_UNAVAILABLE, "frame is not ready")
+                return self._bytes(HTTPStatus.OK, frame, "image/jpeg", "no-store")
+            if method == "GET" and parts in (["frame"], ["frame.jpg"], ["frame", "axes.jpg"],
+                                             ["frame", "camera.jpg"], ["frame", "camera-axes.jpg"]):
+                frame = self.app.simulator.frame(
+                    base_axes=parts[-1] in ("axes.jpg", "camera-axes.jpg"),
+                    show_camera=parts[-1] in ("camera.jpg", "camera-axes.jpg"),
                 )
                 if frame is None:
                     return self._error(HTTPStatus.SERVICE_UNAVAILABLE, "frame is not ready")
@@ -175,12 +288,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                 )
             if method == "GET" and parts == ["calibration"]:
                 return self._json(HTTPStatus.OK, self.app.simulator.calibration_state())
+            if method == "GET" and len(parts) == 3 and parts[:2] == ["calibration", "samples"]:
+                image = self.app.simulator.calibration_image(int(parts[2]))
+                return self._bytes(HTTPStatus.OK, image, "image/jpeg", "no-store")
+            if method == "POST" and parts == ["calibration", "leave"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_leave())
             if method == "GET" and parts == ["calibration", "board.png"]:
                 if not BOARD_IMAGE.is_file():
                     return self._error(HTTPStatus.NOT_FOUND, "ChArUco board image not found")
                 return self._bytes(HTTPStatus.OK, BOARD_IMAGE.read_bytes(), "image/png", "public, max-age=3600")
-            if method == "GET" and parts == ["calibration", "overlay.jpg"]:
-                frame = self.app.simulator.calibration_overlay_frame()
+            if method == "GET" and parts in (["calibration", "target.jpg"], ["calibration", "overlay.jpg"]):
+                frame = self.app.simulator.calibration_display_frame(markers=parts[1] == "overlay.jpg")
                 if frame is None:
                     return self._error(HTTPStatus.SERVICE_UNAVAILABLE, "ChArUco detection view is not ready")
                 return self._bytes(HTTPStatus.OK, frame, "image/jpeg", "no-store")
@@ -190,10 +308,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self._json(HTTPStatus.OK, self.app.simulator.calibration_start())
             if method == "POST" and parts == ["calibration", "next"]:
                 return self._json(HTTPStatus.OK, self.app.simulator.calibration_next())
+            if method == "POST" and parts == ["calibration", "skip"]:
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_next(skip=True))
             if method == "POST" and parts == ["calibration", "move"]:
                 return self._json(HTTPStatus.OK, self.app.simulator.calibration_move())
             if method == "POST" and parts == ["calibration", "capture"]:
-                return self._json(HTTPStatus.OK, self.app.simulator.calibration_capture())
+                body = self._body() if self.headers.get("Content-Length", "0") != "0" else {}
+                return self._json(HTTPStatus.OK, self.app.simulator.calibration_capture(
+                    return_home=body.get("return_home", False)
+                ))
             if method == "POST" and parts == ["calibration", "compute"]:
                 return self._json(HTTPStatus.OK, self.app.simulator.calibration_compute())
             if method == "POST" and parts == ["calibration", "validate"]:
@@ -201,6 +324,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             if method == "POST" and parts == ["calibration", "apply"]:
                 return self._json(HTTPStatus.OK, self.app.simulator.calibration_apply())
             if method == "POST" and parts == ["calibration", "restore"]:
+                pin = self._body().get("pin")
+                if not _pin_matches(pin, self.app.calibration_pin):
+                    return self._error(HTTPStatus.FORBIDDEN, "Incorrect instructor PIN.")
                 return self._json(HTTPStatus.OK, self.app.simulator.calibration_restore())
             if method == "GET" and len(parts) == 2 and parts[0] == "perception":
                 requested = parts[1].lower()
@@ -272,10 +398,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                 )
             if method == "POST" and parts == ["object", "pose"]:
                 body = self._body()
+                options = {}
+                if body.get("on_surface") is True:
+                    if getattr(self.app.simulator, "backend_name", "kinematic") != "kinematic":
+                        raise ValueError("Automatic placement requires the kinematic simulator.")
+                    options["on_surface"] = True
                 return self._json(
                     HTTPStatus.OK,
                     self.app.simulator.set_object_pose(
-                        body.get("position"), body.get("quaternion")
+                        body.get("position"), body.get("quaternion"), **options
                     ),
                 )
             if method == "POST" and parts == ["object", "reset"]:
@@ -377,11 +508,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self._json(HTTPStatus.CREATED, repository.create(kind, body))
             return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "method not allowed")
         item_id = parts[1]
+        if method == "POST" and kind == "actions" and parts[2:] == ["copy"]:
+            changes = self._body() if self.headers.get("Content-Length", "0") != "0" else None
+            return self._json(HTTPStatus.CREATED, repository.copy_action(item_id, changes))
+        if method == "POST" and kind == "sequences" and parts[2:] == ["copy"]:
+            return self._json(HTTPStatus.CREATED, repository.copy_sequence(item_id))
+        if method == "POST" and kind == "sequences" and parts[2:] == ["next"]:
+            if not self.app.next_step(item_id, self._body().get("token")):
+                return self._error(HTTPStatus.CONFLICT, "This step is no longer waiting.")
+            return self._json(HTTPStatus.OK, {"continued": item_id})
         if len(parts) == 3 and parts[2] in ("run", "execute") and method == "POST":
             if kind == "actions":
                 result = self.app.simulator.execute_action(repository.get(kind, item_id))
             elif kind == "sequences":
-                self.app.start_sequence(repository.get(kind, item_id))
+                options = self._body() if self.headers.get("Content-Length", "0") != "0" else {}
+                self.app.start_sequence(repository.get(kind, item_id), step_by_step=options.get("step_by_step", False))
                 result = {"started": item_id}
             else:
                 return self._error(HTTPStatus.METHOD_NOT_ALLOWED, "zones cannot run")
@@ -506,9 +647,19 @@ class KinovaServer(ThreadingHTTPServer):
     ):
         self.repository = repository
         self.simulator = simulator
+        self.calibration_pin = os.environ.get("KINOVA_CALIBRATION_PIN", "0003")
+        if not re.fullmatch(r"[0-9]{4}", self.calibration_pin):
+            raise ValueError("KINOVA_CALIBRATION_PIN must contain four digits.")
+        self.lab_pin = os.environ.get("KINOVA_LAB_PIN", "2468")
+        if not re.fullmatch(r"[0-9]{4}", self.lab_pin):
+            raise ValueError("KINOVA_LAB_PIN must contain four digits.")
+        self.trial = VisionTrial(simulator, repository)
         self.submissions_dir = Path(submissions_dir or APP_ROOT / "TP" / "submissions")
         self.motion_lock = threading.Lock()
         self._sequence_cancel = threading.Event()
+        self._step_release = threading.Event()
+        self._step_by_step = False
+        self._step_token = None
         self._sequence_thread: threading.Thread | None = None
         self._sequence_status = "idle"
         self._sequence_error: str | None = None
@@ -530,6 +681,10 @@ class KinovaServer(ThreadingHTTPServer):
             raise ValueError("unsupported TP challenge")
         if payload.get("sequence_completed") is not True:
             raise ValueError("the pick-and-place sequence must be completed before submission")
+        status = self.sequence_status()
+        if status["running"] or status["status"] != "completed" or status["id"] != payload.get("sequence_id"):
+            raise ValueError("The prepared sequence must finish before submission.")
+        verified = self.trial.verified_record(payload)
         safe_student = re.sub(r"[^A-Za-z0-9_-]+", "_", student).strip("_") or "student"
         timestamp = time.strftime("%Y%m%d-%H%M%S")
         submission_id = f"{timestamp}-{uuid.uuid4().hex[:8]}"
@@ -538,12 +693,8 @@ class KinovaServer(ThreadingHTTPServer):
             "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "student": student,
             "challenge": payload["challenge"],
-            "completed_tasks": payload.get("completed_tasks", {}),
-            "target": payload.get("target"),
-            "action_ids": payload.get("action_ids", []),
-            "sequence_id": payload.get("sequence_id"),
+            **verified,
             "sequence_completed": True,
-            "backend": payload.get("backend", "kinematic"),
         }
         self.submissions_dir.mkdir(parents=True, exist_ok=True)
         path = self.submissions_dir / f"{safe_student}-{submission_id}.json"
@@ -560,10 +711,26 @@ class KinovaServer(ThreadingHTTPServer):
             "name": self._sequence_name,
             "current_step": self._sequence_current_step,
             "step_label": self._sequence_step_label,
+            "step_by_step": self._step_by_step,
+            "step_token": self._step_token,
             "total_steps": self._sequence_total_steps,
+            "vision": self.trial.result,
         }
 
-    def start_sequence(self, sequence: dict[str, Any]) -> None:
+    def next_step(self, sequence_id, token):
+        # A late double-click or request from a second tab must not release
+        # another step, even if the same sequence has already restarted.
+        if (self._sequence_status != "waiting" or self._sequence_id != sequence_id
+                or not token or token != self._step_token or self._sequence_cancel.is_set()):
+            return False
+        self._step_token = None
+        self._sequence_status = "running"
+        self._step_release.set()
+        return True
+
+    def start_sequence(self, sequence: dict[str, Any], *, step_by_step=False, lab_actions=None) -> None:
+        if not isinstance(step_by_step, bool):
+            raise ValueError("step_by_step must be true or false")
         if self._sequence_thread and self._sequence_thread.is_alive():
             raise MotionRejected("another sequence is already running")
         steps = sequence.get("steps") or [
@@ -574,7 +741,11 @@ class KinovaServer(ThreadingHTTPServer):
             step.get("action_id") == HOME_ACTION_ID for step in steps
         ):
             raise MotionRejected("the built-in Home sequence step is available in kinematic mode")
+        assess = self.trial.begin(sequence)
         self._sequence_cancel.clear()
+        self._step_release.clear()
+        self._step_by_step = step_by_step
+        self._step_token = None
         self._sequence_status = "running"
         self._sequence_error = None
         self._sequence_id = str(sequence.get("id", "")) or None
@@ -583,29 +754,52 @@ class KinovaServer(ThreadingHTTPServer):
         self._sequence_total_steps = len(steps)
         self._sequence_step_label = ""
 
+        def before_step(index, label):
+            self._sequence_current_step = index
+            self._sequence_step_label = label
+            if step_by_step and index > 1 and not self._sequence_cancel.is_set():
+                self._step_token = uuid.uuid4().hex
+                self._sequence_status = "waiting"
+                self._step_release.wait()
+                self._step_release.clear()
+                self._step_token = None
+            return not self._sequence_cancel.is_set()
+
         def run() -> None:
             try:
                 if getattr(self.simulator, "backend_name", "kinematic") == "mc_rtc":
-                    self._sequence_current_step = 1 if steps else 0
-                    self.simulator.execute_sequence(sequence, self.repository, self._sequence_cancel)
+                    self.simulator.execute_sequence(sequence, self.repository, self._sequence_cancel,
+                                                    before_step=before_step)
                     self._sequence_status = "cancelled" if self._sequence_cancel.is_set() else "completed"
                     if self._sequence_status == "completed":
                         self._sequence_current_step = self._sequence_total_steps
                     return
                 for step_index, step in enumerate(steps, start=1):
-                    self._sequence_current_step = step_index
-                    if self._sequence_cancel.is_set():
+                    if step["type"] == "delay":
+                        label = f"Wait {float(step['seconds']):g} s"
+                    else:
+                        action_id = step["action_id"]
+                        try:
+                            if action_id == HOME_ACTION_ID:
+                                action = {}
+                            elif lab_actions is not None:
+                                # Exercise 4 uses checked, in-memory actions only.
+                                action = lab_actions[action_id]
+                            else:
+                                action = self.repository.get("actions", action_id)
+                        except KeyError:
+                            self._sequence_current_step = step_index
+                            self._sequence_step_label = "Missing action"
+                            raise MotionRejected("The saved action no longer exists.") from None
+                        label = action.get("name", "Home")
+                    if not before_step(step_index, label):
                         self._sequence_status = "cancelled"
                         return
                     if step["type"] == "delay":
-                        self._sequence_step_label = f"Wait {float(step['seconds']):g} s"
                         if self._sequence_cancel.wait(float(step["seconds"])):
                             self._sequence_status = "cancelled"
                             return
                         continue
-                    action_id = step["action_id"]
-                    action = {} if action_id == HOME_ACTION_ID else self.repository.get("actions", action_id)
-                    self._sequence_step_label = action.get("name", "Home")
                     with self.motion_lock:
                         if self._sequence_cancel.is_set():
                             self._sequence_status = "cancelled"
@@ -627,6 +821,8 @@ class KinovaServer(ThreadingHTTPServer):
                             self._sequence_status = "cancelled"
                             return
                         state = self.simulator.state()
+                        if assess:
+                            self.trial.observe(state)
                         if state.get("stopped") and state.get("error"):
                             raise MotionRejected(state["error"])
                         joint_errors = [
@@ -655,6 +851,15 @@ class KinovaServer(ThreadingHTTPServer):
                         self._sequence_status = "failed"
                         self._sequence_error = "action did not reach its target"
                         return
+                    if lab_actions is not None and label == "Close" and not state["object_grasped"]:
+                        raise MotionRejected("The fingers missed the box. Reset and adjust the grasp.")
+                if self._sequence_cancel.is_set():
+                    self._sequence_status = "cancelled"
+                    return
+                if assess:
+                    self.trial.finish(self.simulator.state())
+                if lab_actions is not None:
+                    self.trial.lab.finish_manipulation(self.simulator.state())
                 self._sequence_status = "completed"
             except (KeyError, MotionRejected, ValueError) as exc:
                 self.simulator.stop()
@@ -674,6 +879,7 @@ class KinovaServer(ThreadingHTTPServer):
 
     def cancel_sequence(self) -> None:
         self._sequence_cancel.set()
+        self._step_release.set()
 
     def reset_sequence_status(self) -> None:
         thread = self._sequence_thread
@@ -681,6 +887,8 @@ class KinovaServer(ThreadingHTTPServer):
             thread.join(timeout=0.5)
         self._sequence_status = "idle"
         self._sequence_error = None
+        self._step_token = None
+        self._step_by_step = False
         self._sequence_id = None
         self._sequence_name = None
         self._sequence_current_step = 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import uuid
 from copy import deepcopy
@@ -350,7 +351,7 @@ class Repository:
                     thickness = float(value["envelope"]["thickness_m"])
                     speed = float(value["envelope"]["speed_mps"])
                 except (KeyError, TypeError, ValueError) as exc:
-                    raise RepositoryError("envelope requires a thickness and a TCP speed limit") from exc
+                    raise RepositoryError("envelope requires a thickness and a speed limit") from exc
                 if not 0.001 <= thickness <= 2.0 or not 0.001 <= speed <= 0.10:
                     raise RepositoryError("envelope thickness must be 0.1–200 cm and speed must be 0.1–10 cm/s")
                 value["envelope"] = {"thickness_m": thickness, "speed_mps": speed}
@@ -368,6 +369,75 @@ class Repository:
                 if item.get("id") == item_id:
                     return deepcopy(item)
         raise KeyError(item_id)
+
+    def copy_action(self, item_id: str, changes: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Create an independent action, including any edits, in one write."""
+        with self._lock:
+            action = self.get("actions", item_id)
+            if changes:
+                if changes.get("type", action["type"]) != action["type"]:
+                    raise RepositoryError("cannot change the action type when copying")
+                action = self._validate("actions", {**action, **changes})
+            del action["id"]
+            names = {item["name"].casefold() for item in self._data["actions"]}
+            if action["name"].casefold() in names:
+                action["name"] = self._copy_name(action["name"], names)
+            return self.create("actions", action)
+
+    @staticmethod
+    def _copy_name(original, names):
+        base = re.sub(r"_copy_[0-9]+$", "", original, flags=re.IGNORECASE) or original
+        number = 1
+        while True:
+            suffix = f"_copy_{number}"
+            name = base[:60 - len(suffix)].rstrip() + suffix
+            if name.casefold() not in names:
+                return name
+            number += 1
+
+    def copy_sequence(self, item_id: str) -> dict[str, Any]:
+        """Clone each distinct action once. Repeated steps still share their copy."""
+        with self._lock:
+            source = self.get("sequences", item_id)
+            name = self._copy_name(source["name"], {s["name"].casefold() for s in self._data["sequences"]})
+            steps = source.get("steps") or [
+                {"type": "action", "action_id": key} for key in source.get("action_ids", [])
+            ]
+            names = {a["name"].casefold() for a in self._data["actions"]}
+            copies = {}
+            for step in steps:
+                if step["type"] != "action" or step["action_id"] == HOME_ACTION_ID:
+                    continue
+                key = step["action_id"]
+                if key not in copies:
+                    action = self.get("actions", key)
+                    action["name"] = self._copy_name(action["name"], names)
+                    names.add(action["name"].casefold())
+                    action["id"] = str(uuid.uuid4())
+                    copies[key] = self._validate("actions", action)
+                step["action_id"] = copies[key]["id"]
+            return self._publish_sequence(name, steps, list(copies.values()))
+
+    def create_vision_sequence(self, name, definitions):
+        """Publish the complete new draft in one write; preserve all older trials."""
+        actions = [self._validate("actions", {**item, "id": str(uuid.uuid4())}) for item in definitions]
+        steps = [{"type": "action", "action_id": a["id"]} for a in actions]
+        return self._publish_sequence(name, steps, actions)
+
+    def _publish_sequence(self, name, steps, actions):
+        sequence = self._validate("sequences", {
+            "id": str(uuid.uuid4()), "name": name, "steps": steps,
+        })
+        with self._lock:
+            previous = self._data
+            self._data = {**previous, "actions": previous["actions"] + actions,
+                          "sequences": previous["sequences"] + [sequence]}
+            try:
+                self._save()
+            except Exception:
+                self._data = previous
+                raise
+        return deepcopy(sequence)
 
     def create(
         self, kind: str, item: dict[str, Any], *, validate_candidate: Callable[[dict[str, Any]], None] | None = None,

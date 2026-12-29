@@ -7,6 +7,8 @@ import numpy as np
 
 from simulation.kinova_webapp.app.repository import Repository
 from simulation.kinova_webapp.app.simulator import HOME, MotionRejected, Simulator
+from simulation.kinova_webapp.app.vision_task import VisionTrial
+from simulation.kinova_webapp.tests.test_code_lab import SOLUTIONS
 
 
 class TeachingMotionTests(unittest.TestCase):
@@ -219,6 +221,36 @@ class TeachingMotionTests(unittest.TestCase):
             self.sim._step_kinematic_servo(.01)
         self.assertFalse(self.sim.state()["object_grasped"])
         np.testing.assert_allclose(self.sim.state()["object"]["position"], [.70,-.05,.11175], atol=.001)
+
+    def test_camera_guided_pick_and_place_onto_and_off_a_platform(self):
+        self.sim.set_mode("s2")
+        self.sim.calibration_restore()
+        sources = {key: value for key, value in SOLUTIONS.items() if key != "mask-quality"}
+        with self.sim.zone_activation_guard() as validate:
+            self.repo.create("zones", dict(name="Platform", shape="cylinder", center=[.70,-.05,.02],
+                                           height=.04, radius=.065), validate_candidate=validate)
+        self.sim.set_object_enabled(True)
+        for dy, dz in ((-.15, .04), (.15, -.04)):
+            trial = VisionTrial(self.sim, self.repo)
+            for _ in range(250):
+                self.sim._step_kinematic_servo(.01)
+            self.sim._render_sensor_locked()
+            body = {"sources": sources, "offset": [0.,0.,0.], "destination": [0.,dy,0.]}
+            target = trial.build(body)
+            self.assertAlmostEqual(target["placement_dz"], dz)
+            self.assertAlmostEqual(target["place"][2] - target["grasp"][2], dz)
+            self.assertAlmostEqual(target["lift"][2], target["transfer"][2])
+            sequence = trial.prepare({**body, "id": target["id"]})
+            self.assertTrue(trial.begin(sequence))
+            for action_id in sequence["action_ids"]:
+                self.sim.execute_action(self.repo.get("actions", action_id))
+                self.settle(.02)
+                trial.observe(self.sim.state())
+            trial.finish(self.sim.state())
+            self.assertTrue(trial.result["verified"], trial.result["message"])
+            self.assertAlmostEqual(self.sim.state()["object"]["z"], .07175 + max(0., dz), delta=.001)
+            self.sim.go_home()
+            self.settle(.02)
 
     def test_stop_holds_immediately_and_discards_the_remaining_path(self):
         self.sim.set_joint_targets(HOME+[1.,0,0,0,0,0,0])

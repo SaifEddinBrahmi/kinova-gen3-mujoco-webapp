@@ -186,3 +186,18 @@ class GripperZoneTests(unittest.TestCase):
         self.sim.set_joint_targets(q)
         self.assert_pad_speed_limited(zone)
         np.testing.assert_allclose(self.sim.state()["joints"], q, atol=1e-8)
+
+    def test_s2_preview_checks_open_finger_without_moving_the_robot(self):
+        self.sim.set_mode("s2")
+        target = dict(quaternion=[.5]*4, closure=.42,
+                      pregrasp=[.435,.1,.072], grasp=[.535,.1,.072], lift=[.535,.1,.192],
+                      transfer=[.535,-.05,.192], place=[.535,-.05,.072], retreat=[.435,-.05,.072])
+        self.activate(min=[0,-.4,-.05], max=[1,.4,.02])
+        self.sim.set_vision_preview(target)
+        self.sim.set_vision_preview(None)
+        self.activate(shape="sphere", center=[.65,.155,.072], radius=.004)
+        with self.assertRaisesRegex(MotionRejected, "Fixture"):
+            self.sim.set_vision_preview(target)
+        self.assertIsNone(self.sim._vision_preview)
+        np.testing.assert_allclose(self.sim.state()["joints"], HOME)
+        self.assertFalse(self.sim.state()["motion_active"])
