@@ -49,6 +49,7 @@ class McRtcBackend:
         # on the same model used by mc_mujoco.
         self._view = Simulator(
             repository, autostart=False, render_size=(640, 480), mode=mode, envelopes_supported=False,
+            s2_object_xy=None,  # The external controller uses the XML object's original pose.
         )
         # MuJoCo's OpenGL context must stay on one thread. HTTP requests can
         # arrive on many threads, so keep the browser mirror renderer here.

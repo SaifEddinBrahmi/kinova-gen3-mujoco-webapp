@@ -21,11 +21,13 @@ import numpy as np
 import yaml
 
 try:  # Support both `python server.py` and package-style test imports.
+    from .gripper_zones import GripperSweep, ZoneSurfaces, ZoneVolume
     from .trajectory import TeachingPath
-    from .repository import Repository, expanded_zone, point_in_zone, segment_intersects_zone, zone_envelope, zone_overlaps_bounds
+    from .repository import Repository, point_in_zone, zone_envelope, zone_overlaps_bounds
 except ImportError:
+    from gripper_zones import GripperSweep, ZoneSurfaces, ZoneVolume
     from trajectory import TeachingPath
-    from repository import Repository, expanded_zone, point_in_zone, segment_intersects_zone, zone_envelope, zone_overlaps_bounds
+    from repository import Repository, point_in_zone, zone_envelope, zone_overlaps_bounds
 
 
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -57,11 +59,10 @@ HOME_DEGREES = np.array([0.818, 14.870, 180.217, -130.220, 1.249, 55.086, 89.215
 HOME = np.radians(HOME_DEGREES)
 
 # The teaching object is 52.1 mm wide along the Robotiq closing direction.
-# The model pad geometry is calibrated against that object: 0.35 is the
-# object-sized grasp, while 0 and 1 remain fully open and fully closed.
-GRASP_TARGET = 0.35
-RELEASE_TARGET = 0.20
+# The visible Robotiq fingertips have a 52.2 mm gap at 42% closure.
+GRASP_TARGET = 0.42
 EXTERNAL_GRASP_DISTANCE = 0.16
+TP2_OBJECT_XY = (.700, .100)
 
 DEFAULT_PERCEPTION_CONFIG = {
     "h_min": 65,
@@ -155,8 +156,10 @@ class Simulator:
         render_size: tuple[int, int] = (640, 480),
         mode: str = "s2",
         envelopes_supported: bool = True,
+        s2_object_xy: tuple[float, float] | None = TP2_OBJECT_XY,
     ):
         self.repository = repository
+        self._s2_object_xy = s2_object_xy
         self._envelopes_supported = envelopes_supported
         self.model_path = Path(model_path).resolve()
         self.model = mujoco.MjModel.from_xml_path(str(self.model_path))
@@ -206,7 +209,12 @@ class Simulator:
         table_geom = mujoco.mj_name2id(
             self.model, mujoco.mjtObj.mjOBJ_GEOM, "tp_table_top"
         )
+        self._table_volume = None
         if table_geom >= 0:
+            # The physical worktop is a world-aligned box, independent of
+            # any optional red zones students draw in the workspace.
+            center, half = self.model.geom_pos[table_geom], self.model.geom_size[table_geom]
+            self._table_volume = ZoneVolume({"name": "Worktable", "min": center - half, "max": center + half})
             # The shared model keeps contact geometry in hidden group 3. Show only
             # the table in this teaching view, without exposing robot collision meshes.
             self.model.geom_group[table_geom] = 1
@@ -236,6 +244,8 @@ class Simulator:
         # Keep the latest raw RGB image. Calibration must run the ChArUco
         # detector on the image, not on a fabricated board pose.
         self._sensor_rgb: np.ndarray | None = None
+        self._grasp_revision = 0
+        self._sensor_revision = -1
         self._sensor_qpos: np.ndarray | None = None
         self._sensor_error: str | None = None
         self._sensor_last_render_at = 0.0
@@ -332,16 +342,24 @@ class Simulator:
         self._object_contype = self.model.geom_contype[self._object_geoms].copy()
         self._object_conaffinity = self.model.geom_conaffinity[self._object_geoms].copy()
         self._object_enabled = True
-        self._finger_pad_geoms = {
-            self._id(mujoco.mjtObj.mjOBJ_GEOM, "left_finger_pad"),
-            self._id(mujoco.mjtObj.mjOBJ_GEOM, "right_finger_pad"),
+        # The simplified contact pads are inset. Check the actual visible
+        # meshes, including the palm and knuckles, against the teaching box.
+        self._gripper_meshes = {
+            i: self.model.body(body).name.removeprefix("robotiq_85_").removesuffix("_link")
+            for i, body in enumerate(self.model.geom_bodyid)
+            if self.model.geom_type[i] == mujoco.mjtGeom.mjGEOM_MESH
+            and self.model.body(body).name.startswith("robotiq_85_")
         }
+        self._zone_probe = GripperSweep(self.model, self._joint_ids, self._gripper_joint_ids,
+                                        self._gripper_signs, self._gripper_meshes, self._arm_reach)
+        self._zone_surfaces = ZoneSurfaces(self.model)
+        for scratch in (self._probe, self._zone_probe.data):
+            scratch.mocap_pos[self._zone_surfaces.slots] = [0., 0., -100.]
+        self._zone_revision = None
         self._object_joint = self._id(mujoco.mjtObj.mjOBJ_JOINT, "tp_object_free")
         self._object_qpos = int(self.model.jnt_qposadr[self._object_joint])
         self._object_dof = int(self.model.jnt_dofadr[self._object_joint])
-        self._object_default_qpos = self.model.qpos0[
-            self._object_qpos : self._object_qpos + 7
-        ].copy()
+        self._object_default_qpos = self._default_object_pose(self._mode)
         self._object_grasped = False
         self._grasp_relative_position = np.zeros(3)
         self._grasp_relative_matrix = np.eye(3)
@@ -397,11 +415,25 @@ class Simulator:
                 self._charuco_geom_alpha[geom_id] if visible else 0.0
             )
 
+    def _default_object_pose(self, mode):
+        pose = self.model.qpos0[self._object_qpos:self._object_qpos + 7].copy()
+        if mode == "s2" and self._s2_object_xy is not None:
+            pose[:2] = self._s2_object_xy
+        return pose
+
     def set_mode(self, mode: str) -> dict[str, Any]:
         value = self._validate_mode(mode)
         with self._lock:
             if value == self._mode:
                 return self.state()
+            # Switch an unused default, but never teleport an active or
+            # manually positioned box when changing classroom mode.
+            default = self._default_object_pose(value)
+            if not self._object_enabled and np.allclose(self._inactive_object_pose, self._object_default_qpos):
+                self._inactive_object_pose = default.copy()
+                self.data.qpos[self._object_qpos:self._object_qpos + 7] = default
+                mujoco.mj_forward(self.model, self.data)
+            self._object_default_qpos = default
             self._mode = value
             self._perception_enabled = SIMULATION_MODES[value]["perception_enabled"]
             self._set_d435_visibility(self._perception_enabled)
@@ -446,8 +478,18 @@ class Simulator:
         transform[:3, 3] = self.model.body_pos[self._charuco_board_body] + body_rotation @ board_origin
         return transform
 
-    def _initialize_home(self) -> None:
+    def _initialize_home(self, object_pose=None) -> None:
+        initial = self._object_default_qpos if object_pose is None else object_pose
+        if self._object_enabled:
+            initial = self._supported_pose_locked(initial)
+            if object_pose is not None:
+                part = self._gripper_collision(HOME, 0., object_pose=initial)
+                if part:
+                    raise MotionRejected(self._collision_message(part))
         mujoco.mj_resetData(self.model, self.data)
+        self._zone_surfaces.bound = None
+        self.data.qpos[self._object_qpos:self._object_qpos + 7] = initial
+        self._sync_surfaces_locked()
         if not self._object_enabled:
             self._inactive_object_pose = self._object_default_qpos.copy()
         self.data.qpos[self._qpos] = HOME
@@ -514,64 +556,154 @@ class Simulator:
             delay = float(self.model.opt.timestep) - (time.monotonic() - started)
             self._shutdown.wait(max(0.0, delay))
 
-    def _advance_reference(self, elapsed: float | None = None) -> np.ndarray:
+    def _zone_volumes_locked(self):
+        revision = self.repository.zone_revision if self.repository else 0
+        if self._zone_revision != revision:
+            if self._zone_revision is not None and self._object_enabled and self._envelopes_supported:
+                # Removing or lowering a support can move the object even
+                # with the arm idle. Discard the old frozen grasp suggestion.
+                self._grasp_revision += 1
+                self._sensor_revision = -1
+            zones = self.repository.enabled_zones() if self.repository else []
+            self._zone_volumes = ZoneVolume.active(zones, self._envelopes_supported)
+            self._solids = [v for v in self._zone_volumes if v.limit is None] if self._envelopes_supported else []
+            if self._table_volume is not None:
+                self._zone_volumes.insert(0, self._table_volume)
+            self._zone_revision = revision
+        return self._zone_volumes
+
+    def _sync_surfaces_locked(self):
+        self._zone_volumes_locked()
+        self._zone_surfaces.sync(self.data, self._solids if self._object_enabled else (),
+                                 self.data.qpos[self._object_qpos:self._object_qpos+3])
+
+    def _supported_pose_locked(self, pose):
+        """Seat the default or random pose on a platform rather than inside it."""
+        self._zone_volumes_locked()
+        pose = pose.copy()
+        rotation = _quaternion_to_matrix(pose[3:])
+        half_z = np.abs(rotation[2]) @ self._zone_probe.box_half
+        for zone in sorted(self._solids, key=lambda v: v.top):
+            if (zone.flat_top_at(pose[:2]) and pose[2] - half_z < zone.top
+                    and pose[2] + half_z > zone.center[2] - zone.half[2]):
+                pose[2] = zone.top + half_z
+                if pose[2] > 1.0:
+                    raise MotionRejected(f"Zone {zone.name} is too high to support the object here.")
+        self._check_object_zones_locked(pose)
+        return pose
+
+    def _check_object_zones_locked(self, pose):
+        self._zone_volumes_locked()
+        for zone in self._solids:
+            if self._zone_probe.object_gap(pose[:3], _quaternion_to_matrix(pose[3:]), zone) < -self._zone_probe.CONTACT:
+                raise MotionRejected(f"Object would overlap zone: {zone.name}. Place it above the surface.")
+
+    def _carried_hit_locked(self, q0, q1, volumes):
+        if self._object_grasped:
+            grasp = self._grasp_relative_position, self._grasp_relative_matrix
+            return self._zone_probe.carried_hit(q0, q1, grasp, volumes, self._probe_pose)
+        return None
+
+    def _payload_reason(self, blocked):
+        name = "the worktable" if blocked is self._table_volume else f"zone: {blocked.name}"
+        return f"The carried object would enter {name}. Lift it higher or adjust the placement."
+
+    def _blocked_reason(self, blocked):
+        if blocked is self._table_volume:
+            return "Table collision: the gripper would hit the worktable. Raise the pose or change the approach."
+        return f"path intersects protection zone: {blocked.name}"
+
+    def _advance_reference(self, elapsed: float | None = None):
+        """Advance the arm and jaws together, including finger-only commands."""
         elapsed = float(self.model.opt.timestep) if elapsed is None else elapsed
         self._envelope_limit_mps = None
         path = self._path
-        if path is None or elapsed <= 0:
-            return np.zeros(7)
-        if self._schedule_key != self._timing_key():
+        remaining = self._gripper_target - self._gripper_reference
+        if elapsed <= 0 or (path is None and not remaining):
+            return np.zeros(7), 0.
+        if path is not None and self._schedule_key != self._timing_key():
             self._retime_locked(path)
+        volumes = self._zone_volumes_locked()
+        requested = float(np.clip(remaining, -self._gripper_speed * elapsed, self._gripper_speed * elapsed))
         advance = elapsed
         for _ in range(12):
-            position, rate = path.sample(path.clock + advance)
-            target = path.joints_at(position) if position < path.end else self._goal.copy()
-            if not self._active_zones:
+            grip_step = requested * (advance / elapsed)
+            target = self._target
+            if path is not None:
+                position, rate = path.sample(path.clock + advance)
+                target = path.joints_at(position) if position < path.end else self._goal.copy()
+            if not volumes:
                 break
-            # Include every crossed knot, also when a late render produces a
-            # long tick. Check the actual FK, not the desired Cartesian line.
-            bounds = [path.position, *path.s[path.segment(path.position)+1:path.segment(position)+1], position]
-            points = [self.data.xpos[self._tcp_body].copy()]
+            # Include every crossed knot, also after a slow render. The jaws
+            # may reach their target before or after any of these arm spans.
             joints = [self._target]
-            for a, b in zip(bounds, bounds[1:]):
-                for s in ((a+b)/2, b):
-                    q = path.joints_at(s)
-                    joints.append(q)
-                    points.append(self._probe_pose(q)[0])
-            edges = list(zip(points, points[1:]))
-            for zone in self._active_zones:
-                if self._path_hits_zone(joints, points, zone):
+            if path is not None:
+                joints.extend(path.q[path.segment(path.position)+1:path.segment(position)+1])
+            joints.append(target)
+            cap = math.inf
+            jaw = self._zone_probe.jaw_travel * abs(grip_step)
+            length = jaw
+            for q0, q1 in zip(joints, joints[1:]):
+                payload_hit = self._carried_hit_locked(q0, q1, volumes)
+                if payload_hit is not None:
                     self._hold_locked()
-                    self._last_error = f"path intersects protection zone: {zone['name']}"
-                    return np.zeros(7)
-            limits = [z["envelope"]["speed_mps"] for z in self._envelopes
-                      if any(segment_intersects_zone(a, b, z) for a, b in edges)]
-            self._envelope_limit_mps = min(limits, default=None)
-            if not limits:
+                    self._last_error = self._payload_reason(payload_hit)
+                    return np.zeros(7), 0.
+                blocked, limit, travel = self._zone_probe.check(
+                    q0, q1, self._gripper_reference, self._gripper_reference + grip_step, volumes)
+                if blocked is not None:
+                    self._hold_locked()
+                    self._last_error = self._blocked_reason(blocked)
+                    return np.zeros(7), 0.
+                if limit is not None:
+                    cap = min(cap, limit)
+                length += travel - jaw  # count jaw travel only once per tick
+            self._envelope_limit_mps = None if cap == math.inf else cap
+            if length <= cap * elapsed:
                 break
-            length = sum(np.linalg.norm(b-a) for a, b in edges)
-            if length <= min(limits)*elapsed:
-                break
-            advance *= 0.98 * min(limits)*elapsed / length
+            advance *= .98 * cap * elapsed / length
         else:
-            return np.zeros(7)
+            return np.zeros(7), 0.
         velocity = (target - self._target) / elapsed
         self._target = target
-        path.clock += advance
-        path.position, path.rate = position, rate
-        if position >= path.end:
-            self._path = None
-        return velocity
+        if path is not None:
+            path.clock += advance
+            path.position, path.rate = position, rate
+            if position >= path.end:
+                self._path = None
+        return velocity, grip_step
 
     def _timing_key(self):
-        return (self._speed_scale, self.repository.zone_revision if self.repository else 0)
+        return (self._speed_scale, self.repository.zone_revision if self.repository else 0,
+                self._gripper_target)
 
-    def _retime_locked(self, path):
-        self._schedule_key = self._timing_key()
-        self._active_zones = self.repository.enabled_zones() if self.repository else []
-        self._envelopes = [outer for zone in self._active_zones
-                           if self._envelopes_supported and (outer := zone_envelope(zone))]
-        path.retime(self._speed_scale, self._envelopes)
+    def _retime_locked(self, path, *, preflight=False):
+        key = self._timing_key()
+        volumes = self._zone_volumes_locked()
+        # A newly activated restriction has passed the activation guard.
+        # Keep a separate runtime stop for out-of-band repository changes.
+        if not preflight:
+            volumes = [v for v in volumes if v.limit is not None]
+        caps = np.ones(len(path.ds))
+        if volumes:
+            jaw = self._zone_probe.jaw_travel * abs(self._gripper_target - self._gripper_reference)
+            for i in range(path.segment(path.position), len(path.ds)):
+                if preflight:
+                    payload_hit = self._carried_hit_locked(path.q[i], path.q[i+1], volumes)
+                    if payload_hit is not None:
+                        self._last_error = self._payload_reason(payload_hit)
+                        raise MotionRejected(self._last_error)
+                blocked, limit, travel = self._zone_probe.check(
+                    path.q[i], path.q[i+1], self._gripper_reference, self._gripper_target, volumes)
+                if blocked is not None:
+                    self._last_error = self._blocked_reason(blocked)
+                    raise MotionRejected(self._last_error)
+                if limit is not None:
+                    # Brake ahead of contact. The servo budgets concurrent
+                    # finger motion separately, once per tick, not per knot.
+                    caps[i] = min(1., .99 * limit * path.ds[i] / max(travel - jaw, 1e-12))
+        path.retime(self._speed_scale, caps)
+        self._schedule_key = key
 
     def _probe_pose(self, joints):
         self._probe.qpos[self._qpos] = joints
@@ -579,14 +711,15 @@ class Simulator:
         return self._probe.xpos[self._tcp_body].copy(), self._probe.xmat[self._tcp_body].reshape(3, 3).copy()
 
     def _install_path_locked(self, joints, label, minimum_duration=0.0, fractions=None):
-        points = [self._probe_pose(q)[0] for q in joints]
-        if self.repository:
-            for zone in self.repository.enabled_zones():
-                if self._path_hits_zone(joints, points, zone):
-                    self._last_error = f"path intersects protection zone: {zone['name']}"
-                    raise MotionRejected(self._last_error)
-        path = TeachingPath(joints, points, self._joint_speed, minimum_duration, fractions)
-        self._retime_locked(path)
+        if self._object_enabled and not self._object_grasped:
+            for q0, q1 in zip(joints, joints[1:]):
+                for q in ((q0 + q1) / 2, q1):
+                    part = self._gripper_collision(q, self._gripper_reference)
+                    if part:
+                        self._last_error = self._collision_message(part)
+                        raise MotionRejected(self._last_error)
+        path = TeachingPath(joints, self._joint_speed, minimum_duration, fractions)
+        self._retime_locked(path, preflight=True)
         self._target = joints[0].copy()
         self._goal = joints[-1].copy()
         self._path = path if np.any(np.abs(np.diff(joints, axis=0)) > 1e-12) else None
@@ -594,36 +727,119 @@ class Simulator:
         self._last_error = None
         self._stopped = False
 
-    def _path_hits_zone(self, joints, points, zone):
-        # The TCP curves even on a straight joint-space span. For a unit
-        # interpolation interval, chord error <= max|p''|/8. The sum of
-        # rotating link vectors bounds |p''| by reach * (sum |dq|)^2.
-        for q0, q1, p0, p1 in zip(joints, joints[1:], points, points[1:]):
-            margin = self._arm_reach * np.sum(np.abs(q1-q0))**2 / 8
-            if segment_intersects_zone(p0, p1, expanded_zone(zone, margin)):
-                return True
-        return False
+    def _pending_zone_hit_locked(self, volumes, closure):
+        """Check the remaining arm path and both directions of jaw motion."""
+        if not volumes:
+            return None
+        path = self._path
+        joints = [self._target]
+        if path is not None:
+            joints.extend(path.q[path.segment(path.position)+1:])
+        else:
+            joints.append(self._target)
+        for q0, q1 in zip(joints, joints[1:]):
+            payload_hit = self._carried_hit_locked(q0, q1, volumes)
+            if payload_hit is not None:
+                return payload_hit
+            blocked, _, _ = self._zone_probe.check(q0, q1, self._gripper_reference, closure, volumes)
+            if blocked is not None:
+                return blocked
+        return None
+
+    @staticmethod
+    def _collision_message(part):
+        name = "palm" if part == "base" else part.replace("finger_tip", "fingertip").replace("_", " ")
+        return (f"Gripper collision: the {name} would enter the box. "
+                "Check the approach, pose and gripper opening.")
+
+    def _gripper_collision(self, joints, closure, *, object_pose=None):
+        """Probe a proposed configuration without advancing the live scene."""
+        probe = self._probe
+        probe.qpos[:] = self.data.qpos
+        probe.qpos[self._qpos] = joints
+        probe.qpos[self._gripper_qposes] = self._gripper_signs * closure * .8
+        if object_pose is not None:
+            probe.qpos[self._object_qpos:self._object_qpos+7] = object_pose
+        mujoco.mj_fwdPosition(self.model, probe)
+        if np.linalg.norm(probe.xpos[self._tcp_body] - probe.xpos[self._object_body]) > .30:
+            return None
+        for geom, name in self._gripper_meshes.items():
+            distance = mujoco.mj_geomDistance(self.model, probe, geom, self._object_geom, .01, None)
+            if distance < -1e-5:
+                return name
+        return None
+
+    def _check_object_pose_locked(self, pose):
+        part = self._gripper_collision(self.data.qpos[self._qpos], self._gripper_reference,
+                                       object_pose=pose)
+        if part:
+            raise MotionRejected(self._collision_message(part))
+
+    def _between_pads_locked(self):
+        """Require the narrow faces to overlap both pads, not just one corner."""
+        tcp, rotation = self._tcp_pose_locked()
+        center = rotation.T @ (self.data.xpos[self._object_body] - tcp)
+        axes = rotation.T @ self.data.xmat[self._object_body].reshape(3, 3)
+        half = np.abs(axes) @ self.model.geom_size[self._object_geom]
+        # Local X closes the jaws. The pads end at Z=159 mm; leave at
+        # least 15 mm of purchase beyond the near face and keep clear of the palm.
+        return (abs(center[0]) <= .0015 and half[0] <= .0265
+                and abs(center[1]) <= half[1] - .015
+                and .110 <= center[2] - half[2] <= .144)
+
+    def _checked_closure_locked(self, value):
+        if not 0.0 <= value <= 1.0:
+            raise MotionRejected("gripper target must be between 0 and 1")
+        start = self._gripper_reference
+        if not self._object_enabled or value <= start:
+            return value
+        if self._object_grasped:
+            return start
+        centered = self._between_pads_locked()
+        if centered:
+            value = min(value, max(start, GRASP_TARGET))
+        joints = self.data.qpos[self._qpos]
+        previous = start
+        for closure in np.linspace(start, value, math.ceil((value-start)/.02)+1)[1:]:
+            part = self._gripper_collision(joints, closure)
+            if part:
+                if not centered or not part.endswith("finger_tip"):
+                    raise MotionRejected(self._collision_message(part))
+                # With millimetre-rounded measurements one finger can touch
+                # first. Stop there, not a few millimetres inside the box.
+                for _ in range(12):
+                    mid = (previous + closure) / 2
+                    if self._gripper_collision(joints, mid):
+                        closure = mid
+                    else:
+                        previous = mid
+                return float(previous)
+            previous = closure
+        return value
 
     def _step_kinematic_servo(self, elapsed: float) -> None:
         """Advance a smooth, exact teaching servo while MuJoCo steps the scene."""
+        if self._object_enabled:
+            self._sync_surfaces_locked()
         tcp_before = self.data.xpos[self._tcp_body].copy()
         had_path = self._path is not None
-        velocity = self._advance_reference(elapsed)
+        velocity, grip_step = self._advance_reference(elapsed)
+        if self._object_enabled and not self._object_grasped and (had_path or grip_step):
+            part = self._gripper_collision(self._target, self._gripper_reference + grip_step)
+            if part:
+                self._hold_locked()
+                self._last_error = self._collision_message(part)
+                return
         self._joint_velocity = velocity
         self.data.qpos[self._qpos] = self._target
         self.data.qvel[self._dofs] = velocity
-        grip_step = float(np.clip(
-            self._gripper_target - self._gripper_reference,
-            -self._gripper_speed * elapsed,
-            self._gripper_speed * elapsed,
-        ))
         self._gripper_reference += grip_step
         gripper_position = self._gripper_signs * self._gripper_reference * 0.8
         gripper_velocity = self._gripper_signs * grip_step * 0.8 / max(elapsed, 1e-6)
         self.data.qpos[self._gripper_qposes] = gripper_position
         self.data.qvel[self._gripper_dofs] = gripper_velocity
         mujoco.mj_forward(self.model, self.data)
-        self._update_grasp_locked()
+        self._update_grasp_locked(grip_step)
         mujoco.mj_step(self.model, self.data)
         # Do not let simplified arm dynamics move the commanded teaching pose.
         self.data.qpos[self._qpos] = self._target
@@ -645,61 +861,31 @@ class Simulator:
                 self._hold_locked()
                 self._last_error = "Motion stopped: the requested final tool pose was not reached."
 
-    def _update_grasp_locked(self) -> None:
-        """Latch a well-centered object and release it as the fingers open."""
+    def _update_grasp_locked(self, grip_step) -> None:
+        """Only a closing command with two-sided contact can pick up a box."""
         if not self._object_enabled:
             return
         if self._object_grasped:
-            if (
-                self._gripper_target < RELEASE_TARGET
-                and self._gripper_reference < RELEASE_TARGET
-            ):
+            if grip_step < 0:
                 self._object_grasped = False
+                # Invalidate frozen grasp suggestions without invalidating
+                # the Code Lab exercise that intentionally moved this box.
+                self._grasp_revision += 1
+                self._sensor_revision = -1
             else:
                 self._place_grasped_object_locked()
             return
-        if (
-            self._gripper_target < GRASP_TARGET
-            or self._gripper_reference < GRASP_TARGET
-        ):
+        if (grip_step <= 0 or self._gripper_reference < self._gripper_target
+                or self._gripper_reference < .38
+                or not self._between_pads_locked()):
             return
-        tcp_position, tcp_matrix = self._tcp_pose_locked()
-        object_position = self.data.xpos[self._object_body].copy()
-        object_matrix = self.data.xmat[self._object_body].reshape(3, 3).copy()
-        relative_position = tcp_matrix.T @ (object_position - tcp_position)
-        # The Robotiq fingers close along local X. The object center must also
-        # lie near the finger-pad depth, along positive local Z.
-        if not (
-            abs(relative_position[0]) <= 0.04
-            and abs(relative_position[1]) <= 0.055
-            and 0.08 <= relative_position[2] <= 0.17
-        ):
+        gaps = [mujoco.mj_geomDistance(self.model, self.data, geom, self._object_geom, .01, None)
+                for geom, name in self._gripper_meshes.items() if name.endswith("finger_tip")]
+        if len(gaps) != 2 or min(gaps) > .0001 or max(gaps) > .0032:
             return
-        contacted_pads = set()
-        for index in range(self.data.ncon):
-            contact = self.data.contact[index]
-            pair = {int(contact.geom1), int(contact.geom2)}
-            if self._object_geom in pair:
-                contacted_pads.update(pair & self._finger_pad_geoms)
-        # MuJoCo contact points depend on the simplified pad mesh and may only
-        # appear at the last few millimetres of travel. The centered geometry
-        # check above is the authoritative teaching grasp condition; contacts
-        # are accepted when available, but are not required to force a nearly
-        # closed visual pose around the object.
-        tcp_local_pad_positions = []
-        for geom_id in self._finger_pad_geoms:
-            tcp_local_pad_positions.append(
-                tcp_matrix.T @ (self.data.geom_xpos[geom_id] - tcp_position)
-            )
-        if len(tcp_local_pad_positions) != 2:
-            return
-        pad_gap = abs(tcp_local_pad_positions[0][1] - tcp_local_pad_positions[1][1])
-        object_width = 0.0521
-        pad_depth = 0.018
-        if pad_gap > object_width + (2.0 * pad_depth) + 0.004:
-            return
-        self._grasp_relative_position = relative_position
-        self._grasp_relative_matrix = tcp_matrix.T @ object_matrix
+        tcp, rotation = self._tcp_pose_locked()
+        self._grasp_relative_position = rotation.T @ (self.data.xpos[self._object_body] - tcp)
+        self._grasp_relative_matrix = rotation.T @ self.data.xmat[self._object_body].reshape(3, 3)
         self._object_grasped = True
         self._place_grasped_object_locked()
 
@@ -1180,7 +1366,13 @@ class Simulator:
             tcp = self._tcp_pose_locked()[0] if tcp_position is None else tcp_position
             if point_in_zone(tcp, {**zone, "enabled": True}):
                 return "The tool center point is inside this zone. Move the robot or adjust the zone before activating it."
+            if self._envelopes_supported and self._gripper_touches_zone_locked(ZoneVolume(zone)):
+                return "This zone touches the gripper. Move the robot or adjust the zone before activating it."
+            if self._envelopes_supported and self._object_overlaps_zone_locked(ZoneVolume(zone)):
+                return "This zone overlaps the object. Move the object or lower the top surface."
             for geom in self._robot_visual_geoms:
+                if self._envelopes_supported and geom in self._zone_probe.geoms:
+                    continue
                 if self.model.geom_rgba[geom, 3] <= 0:
                     continue
                 rotation = self.data.geom_xmat[geom].reshape(3, 3)
@@ -1188,8 +1380,18 @@ class Simulator:
                 center = self.data.geom_xpos[geom] + rotation @ bounds[:3]
                 half = np.abs(rotation) @ bounds[3:]
                 if zone_overlaps_bounds(zone, center - half, center + half):
-                    return "This zone may overlap part of the robot. Motion protection checks only the tool center point."
+                    return "This zone may overlap the robot arm. Arm links are not protected."
             return None
+
+    def _gripper_touches_zone_locked(self, volume):
+        q = self.data.qpos[self._qpos]
+        c = self._gripper_reference
+        return self._zone_probe.check(q, q, c, c, [volume])[0] is not None
+
+    def _object_overlaps_zone_locked(self, volume):
+        return self._object_enabled and self._zone_probe.object_gap(
+            self.data.xpos[self._object_body], self.data.xmat[self._object_body].reshape(3, 3),
+            volume) < -self._zone_probe.CONTACT
 
     @contextmanager
     def zone_activation_guard(self, *, external_tcp=None, external=False):
@@ -1207,11 +1409,14 @@ class Simulator:
                     raise MotionRejected(
                         "The tool center point is inside this zone. Move the robot or adjust the zone before activating it."
                     )
-                if not external and self._path is not None:
-                    plan = self._path
-                    first = plan.segment(plan.position)+1
-                    if self._path_hits_zone([self._target, *plan.q[first:]], [tcp, *plan.xyz[first:]], zone):
-                        raise MotionRejected("The tool is moving through this zone. Stop or wait for the motion before activating it.")
+                if not external:
+                    volume = ZoneVolume(zone)
+                    if self._gripper_touches_zone_locked(volume):
+                        raise MotionRejected("This zone touches the gripper. Move the robot or adjust the zone before activating it.")
+                    if self._object_overlaps_zone_locked(volume):
+                        raise MotionRejected("This zone overlaps the object. Move the object or lower the top surface.")
+                    if self._pending_zone_hit_locked([volume], self._gripper_target):
+                        raise MotionRejected("The gripper or its object is moving through this zone. Stop or wait for the motion before activating it.")
             yield validate
 
     @staticmethod
@@ -1689,6 +1894,7 @@ class Simulator:
                 "mode_title": SIMULATION_MODES[self._mode]["title"],
                 "mode_description": SIMULATION_MODES[self._mode]["description"],
                 "perception_enabled": self._perception_enabled,
+                "grasp_revision": self._grasp_revision,
                 "camera_distance": self._camera_distance,
                 "workspace_camera": {
                     "lookat": self._camera_lookat.tolist(),
@@ -1849,9 +2055,18 @@ class Simulator:
                 self._render_disabled = False
                 self._render_locked()
 
-    def reset(self) -> dict[str, Any]:
+    def reset(self, *, object_pose=None) -> dict[str, Any]:
         with self._lock:
-            self._initialize_home()
+            # Reset restores Home with open jaws without traversing a path.
+            # A zone created while the arm was away can now cover that pose.
+            restricted = [v for v in self._zone_volumes_locked() if v.limit is None]
+            if restricted:
+                blocked, _, _ = self._zone_probe.check(HOME, HOME, 0., 0., restricted)
+                if blocked is not None:
+                    self._hold_locked()
+                    self._last_error = f"Home overlaps protection zone: {blocked.name}. Adjust or disable it before resetting."
+                    raise MotionRejected(self._last_error)
+            self._initialize_home(object_pose)
             self._stopped = False
             self._last_error = None
             self._calibration_route_index = None
@@ -1944,11 +2159,14 @@ class Simulator:
         return self.state()
 
     def set_gripper(self, target: float, *, label="Gripper") -> dict[str, Any]:
-        value = float(target)
-        if not 0.0 <= value <= 1.0:
-            raise MotionRejected("gripper target must be between 0 and 1")
         with self._lock:
-            self._gripper_target = value
+            closure = self._checked_closure_locked(float(target))
+            restricted = [v for v in self._zone_volumes_locked() if v.limit is None]
+            blocked = self._pending_zone_hit_locked(restricted, closure)
+            if blocked is not None:
+                self._last_error = self._blocked_reason(blocked)
+                raise MotionRejected(self._last_error)
+            self._gripper_target = closure
             self._motion_label = label
             self._last_error = None
             self._stopped = False
@@ -1957,11 +2175,16 @@ class Simulator:
     def _set_object_enabled_locked(self, enabled: bool) -> None:
         if enabled == self._object_enabled:
             return
+        if enabled:
+            pose = self._supported_pose_locked(self._inactive_object_pose)
+            self._check_object_pose_locked(pose)
+            self.data.qpos[self._object_qpos:self._object_qpos+7] = pose
         if not enabled:
             self._inactive_object_pose = self.data.qpos[
                 self._object_qpos : self._object_qpos + 7
             ].copy()
         self._object_enabled = enabled
+        self._sync_surfaces_locked()
         self._object_grasped = False
         self.model.geom_rgba[self._object_geoms, 3] = self._object_geom_alpha if enabled else 0
         self.model.site_rgba[self._object_sites, 3] = self._object_site_alpha if enabled else 0
@@ -1990,6 +2213,8 @@ class Simulator:
         self,
         position: Iterable[float],
         quaternion: Iterable[float],
+        *,
+        on_surface: bool = False,
     ) -> dict[str, Any]:
         target_position = _vector(position, 3, "object position")
         target_quaternion = _vector(quaternion, 4, "object quaternion")
@@ -2008,8 +2233,13 @@ class Simulator:
                 raise MotionRejected("activate the teaching object before moving it")
             if self._object_grasped:
                 raise MotionRejected("open the gripper before moving the object manually")
-            self.data.qpos[self._object_qpos : self._object_qpos + 3] = target_position
-            self.data.qpos[self._object_qpos + 3 : self._object_qpos + 7] = target_quaternion
+            pose = np.r_[target_position, target_quaternion]
+            if on_surface:
+                pose = self._supported_pose_locked(pose)
+            else:
+                self._check_object_zones_locked(pose)
+            self._check_object_pose_locked(pose)
+            self.data.qpos[self._object_qpos : self._object_qpos + 7] = pose
             self.data.qvel[self._object_dof : self._object_dof + 6] = 0.0
             mujoco.mj_forward(self.model, self.data)
         return self.state()
@@ -2018,10 +2248,12 @@ class Simulator:
         with self._lock:
             if not self._object_enabled:
                 raise MotionRejected("activate the teaching object before restoring its pose")
+            pose = self._supported_pose_locked(self._object_default_qpos)
+            self._check_object_pose_locked(pose)
             self._object_grasped = False
             self.data.qpos[
                 self._object_qpos : self._object_qpos + 7
-            ] = self._object_default_qpos
+            ] = pose
             self.data.qvel[self._object_dof : self._object_dof + 6] = 0.0
             mujoco.mj_forward(self.model, self.data)
         return self.state()
@@ -2086,48 +2318,16 @@ class Simulator:
         if quaternion is not None:
             desired_matrix = _quaternion_to_matrix(_vector(quaternion, 4, "quaternion"))
         with self._lock:
-            start, rotation = self._tcp_pose_locked()
             if desired_matrix is None:
                 desired_matrix = self._tcp_goal_matrix.copy()
             controls = [] if bezier_controls is None else [_vector(p, 3, "Bezier control") for p in bezier_controls]
             if controls and len(controls) != 2:
                 raise MotionRejected("a Cartesian Bezier curve requires two control points")
             if not controls:
-                self._reject_zones([start, desired_position])
-            q0, q1 = _matrix_to_quaternion(rotation), _matrix_to_quaternion(desired_matrix)
-            length = sum(np.linalg.norm(d) for d in np.diff([start, *controls, desired_position], axis=0))
-            angle = 2*math.acos(min(1.0, abs(float(q0 @ q1))))
-            if length > 5.0:
-                raise MotionRejected("Cartesian path exceeds the teaching workspace")
-            count = max(2, math.ceil(length/0.006), math.ceil(angle/0.035))
-            joints = [self.data.qpos[self._qpos].copy()]
-            fractions = [0.]
-
-            def pose(f):
-                position = ((1-f)*start + f*desired_position if not controls else
-                            (1-f)**3*start + 3*(1-f)**2*f*controls[0] +
-                            3*(1-f)*f*f*controls[1] + f**3*desired_position)
-                return position, _quaternion_to_matrix(_slerp_quaternion(q0, q1, f))
-
-            def append(a, b, depth=0):
-                p, r = pose(b)
-                q = self._solve_ik_locked(p, r, seed=joints[-1])
-                mid = (a+b)/2
-                wanted_p, wanted_r = pose(mid)
-                actual_p, actual_r = self._probe_pose((q+joints[-1])/2)
-                if (np.max(np.abs(q-joints[-1])) > 0.025 or np.linalg.norm(actual_p-wanted_p) > .0004
-                        or np.trace(wanted_r @ actual_r.T) < 1+2*math.cos(.002)):
-                    if depth == 8:
-                        raise MotionRejected("Cartesian path cannot be followed continuously")
-                    append(a, mid, depth+1)
-                    append(mid, b, depth+1)
-                else:
-                    joints.append(q)
-                    fractions.append(b)
-
+                self._reject_zones([self._tcp_pose_locked()[0], desired_position])
             try:
-                for i in range(count):
-                    append(i/count, (i+1)/count)
+                joints, fractions = self._cartesian_path_locked(
+                    self.data.qpos[self._qpos].copy(), desired_position, desired_matrix, controls)
             except MotionRejected as exc:
                 self._last_error = str(exc)
                 raise
@@ -2135,6 +2335,44 @@ class Simulator:
             self._tcp_goal_position = desired_position.copy()
             self._tcp_goal_matrix = desired_matrix.copy()
         return self.state()
+
+    def _cartesian_path_locked(self, seed, desired_position, desired_matrix, controls=()):
+        """Use the same IK path for a non-moving S2 preview and execution."""
+        start, rotation = self._probe_pose(seed)
+        q0, q1 = _matrix_to_quaternion(rotation), _matrix_to_quaternion(desired_matrix)
+        length = sum(np.linalg.norm(d) for d in np.diff([start, *controls, desired_position], axis=0))
+        angle = 2*math.acos(min(1.0, abs(float(q0 @ q1))))
+        if length > 5.0:
+            raise MotionRejected("Cartesian path exceeds the teaching workspace")
+        count = max(2, math.ceil(length/0.006), math.ceil(angle/0.035))
+        joints = [seed]
+        fractions = [0.]
+
+        def pose(f):
+            position = ((1-f)*start + f*desired_position if not controls else
+                        (1-f)**3*start + 3*(1-f)**2*f*controls[0] +
+                        3*(1-f)*f*f*controls[1] + f**3*desired_position)
+            return position, _quaternion_to_matrix(_slerp_quaternion(q0, q1, f))
+
+        def append(a, b, depth=0):
+            p, r = pose(b)
+            q = self._solve_ik_locked(p, r, seed=joints[-1])
+            mid = (a+b)/2
+            wanted_p, wanted_r = pose(mid)
+            actual_p, actual_r = self._probe_pose((q+joints[-1])/2)
+            if (np.max(np.abs(q-joints[-1])) > 0.025 or np.linalg.norm(actual_p-wanted_p) > .0004
+                    or np.trace(wanted_r @ actual_r.T) < 1+2*math.cos(.002)):
+                if depth == 8:
+                    raise MotionRejected("Cartesian path cannot be followed continuously")
+                append(a, mid, depth+1)
+                append(mid, b, depth+1)
+            else:
+                joints.append(q)
+                fractions.append(b)
+
+        for i in range(count):
+            append(i/count, (i+1)/count)
+        return joints, fractions
 
     def motion_time_remaining(self) -> float:
         """Estimate settling time using the same speed limits as the servo."""
@@ -2156,22 +2394,35 @@ class Simulator:
         return float(np.max(np.linalg.norm(velocities, axis=1)))
 
     def execute_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        # A saved arm action may also include finger closure. Validate both
+        # before installing either target, and keep the servo out until done.
+        with self._lock:
+            return self._execute_action_locked(action)
+
+    def _execute_action_locked(self, action: dict[str, Any]) -> dict[str, Any]:
         label = action.get("name") or "Action"
+        if action.get("type") == "gripper":
+            return self.set_gripper(action["gripper"], label=label)
+        previous = self._gripper_target
+        if "gripper" in action:
+            self._gripper_target = self._checked_closure_locked(float(action["gripper"]))
+        try:
+            return self._execute_arm_action_locked(action, label)
+        except Exception:
+            # A rejected combined action must not move the fingers either.
+            self._gripper_target = previous
+            raise
+
+    def _execute_arm_action_locked(self, action, label):
         if action.get("type") == "joint":
-            result = self.set_joint_targets(action["joints"], label=label)
-        elif action.get("type") == "cartesian":
-            result = self.set_cartesian_target(
+            return self.set_joint_targets(action["joints"], label=label)
+        if action.get("type") == "cartesian":
+            return self.set_cartesian_target(
                 action["position"], action.get("quaternion"), label=label,
                 bezier_controls=action.get("bezier_controls"),
                 minimum_duration=float(action.get("duration", 2)) if action.get("smooth") else 0,
             )
-        elif action.get("type") == "gripper":
-            return self.set_gripper(action["gripper"], label=label)
-        else:
-            raise MotionRejected("unknown action type")
-        if "gripper" in action:
-            result = self.set_gripper(action["gripper"], label=label)
-        return result
+        raise MotionRejected("unknown action type")
 
     def _tcp_pose_locked(self) -> tuple[np.ndarray, np.ndarray]:
         return self.data.xpos[self._tcp_body].copy(), self.data.xmat[self._tcp_body].reshape(3, 3).copy()

@@ -3,19 +3,13 @@ import math
 
 import numpy as np
 
-try:
-    from .repository import segment_intersects_zone
-except ImportError:
-    from repository import segment_intersects_zone
-
 
 class TeachingPath:
     # Maximum change per second of the path rate (1 = full joint speed).
     ACCEL = 2.0
 
-    def __init__(self, joints, tcp, joint_speed, minimum_duration=0.0, fractions=None):
+    def __init__(self, joints, joint_speed, minimum_duration=0.0, fractions=None):
         self.q = np.asarray(joints)
-        self.xyz = np.asarray(tcp)
         count = len(self.q) - 1
         # Use a common parameter for all seven joints; a speed change must
         # retime the same geometry, never independently clip its coordinates.
@@ -33,24 +27,16 @@ class TeachingPath:
         i = self.segment(s)
         return self.q[i] + ((s - self.s[i]) / self.ds[i]) * (self.q[i+1] - self.q[i])
 
-    def retime(self, scale, envelopes):
+    def retime(self, scale, segment_caps):
         """Forward/backward speed pass: start braking *before* a slower span."""
         i = self.segment(self.position)
         knots = np.r_[self.position, self.s[i+1:]]
         if len(knots) == 2:
             knots = np.insert(knots, 1, (knots[0] + knots[1]) / 2)
         ds = np.diff(knots)
-        span_caps = []
-        for s in knots[:-1]:
-            j = self.segment(s)
-            a, b = self.xyz[j:j+2]
-            cap = 1.0
-            for zone in envelopes:
-                if segment_intersects_zone(a, b, zone):
-                    # Small margin for curvature between sampled tool poses.
-                    cap = min(cap, 0.99 * zone["envelope"]["speed_mps"] * self.ds[j]
-                              / max(np.linalg.norm(b - a), 1e-12))
-            span_caps.append(cap)
+        # Caps include wrist rotation and the swept gripper, even for a
+        # stationary TCP. The last segment may have been split in two above.
+        span_caps = [segment_caps[self.segment(s)] for s in knots[:-1]]
         safety = np.minimum(np.r_[span_caps[0], span_caps], np.r_[span_caps, span_caps[-1]])
         rates = np.minimum(scale, safety)
         # A lower setting takes effect through a ramp; a protection limit

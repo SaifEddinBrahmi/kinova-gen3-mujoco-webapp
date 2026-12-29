@@ -85,6 +85,10 @@
 
   <worldbody>
     <light name="top" pos="0 0 2" mode="trackcom"/>
+    <!-- Non-contact distance-query slot. Only the simulator's scratch data
+         positions it; actual zones are drawn separately in the workspace. -->
+    <geom name="tp_zone_probe" type="box" size=".001 .001 .001"
+          contype="0" conaffinity="0" group="4" rgba="0 0 0 0"/>
 
     <!-- The robot base origin is level with the classroom work surface. -->
     <geom name="tp_table_top" class="tpContact" type="box" pos="0.45 0 -0.025"
@@ -185,6 +189,9 @@
                     <geom mesh="bracelet_no_vision_link_visual"/>
                     <geom class="robotCollision" mesh="bracelet_no_vision_link_collision"/>
                     <body name="end_effector_link" quat="0 1 0 0" pos="0 0 -0.061525">
+                      <!-- Retain protection of the original tool reference point. -->
+                      <geom name="tp_zone_tcp" type="sphere" size=".000001" mass="0"
+                            contype="0" conaffinity="0" group="4" rgba="0 0 0 0"/>
 		      <site name="ft_site" size="0.01" pos="0.0 0.0 0.0"/>
                       <!-- Robotiq 2F-85 passive joints — required to match mc_kinova 13-DOF model -->
                       <body name="robotiq_85_base_link" pos="0 0 0">
@@ -272,7 +279,21 @@
       </body>
     </body>
 
+    <!-- Non-rendered contact primitives for nearby active red zones. -->
+    <replicate count="16">
+      <body name="tp_zone_body" mocap="true" pos="0 0 -0.1">
+        <geom name="tp_zone_surface" type="box" size=".001 .001 .001"
+              contype="0" conaffinity="0" group="4" rgba="0 0 0 0"/>
+      </body>
+    </replicate>
   </worldbody>
+
+  <contact>
+    <!-- Explicit pairs keep the editable supports local to the teaching
+         object, independent of the arm's collision masks and mesh BVH. -->
+    <pair geom1="tp_object_collision" geom2="tp_zone_surface" condim="4"
+          friction="1.2 1.2 .02 .002 .002" solref=".006 1" solimp=".95 .99 .001"/>
+  </contact>
 
   <equality>
     <!-- Robotiq 2F-85 mimic joints, matching the URDF/RViz linkage. -->

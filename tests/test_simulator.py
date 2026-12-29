@@ -199,7 +199,11 @@ class SimulatorTests(unittest.TestCase):
                 ))
             outer = zone_envelope(zones[0])
             state = simulator.set_joint_targets(goal)
-            for _ in range(600):
+            # The fingertips enter earlier and travel faster than the TCP.
+            # Allow the planned traversal time plus one second of servo margin.
+            duration = simulator.motion_time_remaining()
+            self.assertLess(duration, 20)
+            for _ in range(int(duration / .02) + 50):
                 previous = state["tcp"]["position"]
                 with simulator._lock:
                     simulator._step_kinematic_servo(0.02)
@@ -271,6 +275,7 @@ class SimulatorTests(unittest.TestCase):
     def test_teaching_object_is_inactive_on_startup_in_both_modes(self):
         for mode in ("s1", "s2"):
             with self.subTest(mode=mode):
+                expected = [.65, 0, .07175] if mode == "s1" else [.70, .10, .07175]
                 simulator = Simulator(self.repository, autostart=False, mode=mode)
                 try:
                     self.assertFalse(simulator.state()["object"]["enabled"])
@@ -278,10 +283,25 @@ class SimulatorTests(unittest.TestCase):
                     self.assertFalse(np.any(simulator.model.geom_rgba[simulator._object_geoms, 3]))
                     self.assertFalse(np.any(simulator.model.geom_contype[simulator._object_geoms]))
                     self.assertFalse(np.any(simulator.model.geom_conaffinity[simulator._object_geoms]))
-                    self.assertTrue(simulator.set_object_enabled(True)["object"]["enabled"])
-                    self.assertTrue(simulator.reset()["object"]["enabled"])
+                    obj = simulator.set_object_enabled(True)["object"]
+                    self.assertTrue(obj["enabled"])
+                    np.testing.assert_allclose(obj["position"], expected)
+                    simulator.set_object_pose([.60, .12, .08], [1, 0, 0, 0])
+                    np.testing.assert_allclose(simulator.reset_object()["object"]["position"], expected)
+                    simulator.set_object_pose([.60, .12, .08], [1, 0, 0, 0])
+                    obj = simulator.reset()["object"]
+                    self.assertTrue(obj["enabled"])
+                    np.testing.assert_allclose(obj["position"], expected)
                 finally:
                     simulator.close()
+
+    def test_mode_switch_preserves_a_placed_box_but_updates_the_default(self):
+        with Simulator(autostart=False, mode="s1") as sim:
+            sim.set_mode("s2")
+            np.testing.assert_allclose(sim.set_object_enabled(True)["object"]["position"], [.70, .10, .07175])
+            sim.set_object_pose([.60, .12, .08], [1, 0, 0, 0])
+            np.testing.assert_allclose(sim.set_mode("s1")["object"]["position"], [.60, .12, .08])
+            np.testing.assert_allclose(sim.reset_object()["object"]["position"], [.65, 0, .07175])
 
     def test_gripper_mimic_joints_remain_symmetric(self):
         self.simulator.set_gripper(0.5)
@@ -301,21 +321,21 @@ class SimulatorTests(unittest.TestCase):
         self.simulator.set_object_enabled(True)
         rotation = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float)
         quaternion = _matrix_to_quaternion(rotation)
-        self.simulator.set_cartesian_target([0.532, 0.0, 0.07175], quaternion)
-        with self.simulator._lock:
-            self.simulator._target = self.simulator._goal.copy()
-            self.simulator.data.qpos[self.simulator._qpos] = self.simulator._target
-            np.testing.assert_allclose(
-                self.simulator.data.qpos[
-                    self.simulator._object_qpos : self.simulator._object_qpos + 2
-                ],
-                [0.65, 0.0],
-                atol=1e-6,
-            )
-            import mujoco
-
-            mujoco.mj_forward(self.simulator.model, self.simulator.data)
-        self.simulator.set_gripper(0.35)
+        # A diagonal shortcut from Home hits the side of the offset box.
+        with self.assertRaisesRegex(MotionRejected, "Gripper collision"):
+            self.simulator.set_cartesian_target([.535, .100, .072], quaternion)
+        for x in (.435, .535):
+            self.simulator.set_cartesian_target([x, .100, .072], quaternion)
+            for _ in range(500):
+                self.simulator._step_kinematic_servo(.025)
+                if not self.simulator._path:
+                    break
+            self.assertFalse(self.simulator.state()["motion_active"])
+            self.assertIsNone(self.simulator.state()["error"])
+            np.testing.assert_allclose(self.simulator.state()["tcp"]["position"], [x, .100, .072], atol=.0005)
+        np.testing.assert_allclose(self.simulator.state()["object"]["position"][:2],
+                                   [.70, .10], atol=1e-6)
+        self.assertAlmostEqual(self.simulator.set_gripper(1.0)["gripper_target"], .42, places=3)
         with self.simulator._lock:
             for _ in range(20):
                 self.simulator._step_kinematic_servo(0.2)
@@ -327,7 +347,7 @@ class SimulatorTests(unittest.TestCase):
             initial_z = float(
                 self.simulator.data.qpos[self.simulator._object_qpos + 2]
             )
-        self.simulator.set_cartesian_target([0.532, 0.0, 0.22175], quaternion)
+        self.simulator.set_cartesian_target([.535, .100, .192], quaternion)
         with self.simulator._lock:
             for _ in range(100):
                 self.simulator._step_kinematic_servo(0.05)
@@ -343,6 +363,7 @@ class SimulatorTests(unittest.TestCase):
 
     def test_external_qp_mirror_latches_and_releases_object(self):
         self.simulator.set_object_enabled(True)
+        self.simulator.set_object_pose([.65, 0., .07175], [.707, 0., 0., .707])
         rotation = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float)
         quaternion = _matrix_to_quaternion(rotation)
 
@@ -384,7 +405,7 @@ class SimulatorTests(unittest.TestCase):
         np.testing.assert_allclose(state["object"]["position"], [0.60, 0.10, 0.10])
         restored = self.simulator.reset_object()
         np.testing.assert_allclose(
-            restored["object"]["position"], [0.65, 0.0, 0.07175], atol=1e-6
+            restored["object"]["position"], [0.70, 0.10, 0.07175], atol=1e-6
         )
         with self.assertRaises(MotionRejected):
             self.simulator.set_object_pose([1.2, 0.0, 0.1], [1, 0, 0, 0])
