@@ -1,68 +1,95 @@
 # Kinova Gen3 Teaching Simulator
 
-Standalone MuJoCo teaching application for the Kinova Gen3 and Robotiq 2F-85.
+Simulate the Kinova Gen3 arm and its gripper in your browser. No physical robot, camera or ROS 2 installation is needed.
 
-## Quick start
+## Windows · PowerShell
 
-From the simulator folder (the one containing `run.sh`):
+### 1. Open the project
+
+Open the cloned folder containing `requirements.txt` in File Explorer.
+Type `powershell` in the address bar and press **Enter**.
+
+<details>
+<summary>Not cloned yet? Run these commands in PowerShell.</summary>
+
+```powershell
+git clone https://github.com/SaifEddinBrahmi/kinova-gen3-mujoco-webapp.git
+cd .\kinova-gen3-mujoco-webapp
+```
+
+</details>
+
+### 2. Install once
+
+Run these commands **one at a time**. The first selects **Python 3.10** even if another version is the default.
+
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+If the first command fails, stop and run `py --list`. If Python 3.10 is missing, install **Python 3.10 (64-bit)** before trying again.
+
+### 3. Start TP2 with the saved demo
+
+```powershell
+.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role instructor
+```
+
+Keep PowerShell open and visit **<http://127.0.0.1:8090/>** on the same PC.
+This demo uses saved positions, so you can run it before calibration.
+
+1. Click **Object → Activate object**. Keep the default position.
+2. Open **Sequences** and click **Execute** next to **TP2 - Vision pick and place (-150 mm Y)**.
+3. Watch the robot move the box 15 cm to the right and return Home.
+
+To repeat, click **Object → Restore default** first.
+To stop, press **Ctrl+C** in PowerShell. Next time, skip the installation.
+
+## Other Windows sessions
+
+Stop the previous session with **Ctrl+C**, then run **one** command below.
+
+**TP1 · Instructor** — <http://127.0.0.1:8090/>
+
+```powershell
+.\.venv\Scripts\python.exe .\app\server.py --mode s1 --role instructor
+```
+
+Activate the object, then run **Demo - Side pick and place 15 cm right** in **Sequences**.
+
+**TP2 · Student** — <http://127.0.0.1:8101/>
+
+```powershell
+.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role student
+```
+
+**TP1 · Student** — <http://127.0.0.1:8101/>
+
+```powershell
+.\.venv\Scripts\python.exe .\app\server.py --mode s1 --role student
+```
+
+Students start with **Home** only. Each TP saves their work separately on this PC.
+
+<details>
+<summary>Linux · Bash</summary>
+
+From the folder containing `requirements.txt`, install once:
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-./run.sh --mode s1
+./.venv/bin/python -m pip install -r requirements.txt
 ```
 
-Open `http://127.0.0.1:8101` (student by default).
-
-## Student and instructor sessions
-
-Start either role, or use two terminals to open both on the same PC:
-
-| S2 session | Linux | Windows (PowerShell) | Local address |
-|---|---|---|---|
-| Student | `./run.sh --mode s2 --role student` | `.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role student` | <http://127.0.0.1:8101/> |
-| Instructor | `./run.sh --mode s2 --role instructor` | `.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role instructor` | <http://127.0.0.1:8090/> |
-
-Students start with **Home** and keep their work in `var/instances/tp2.json`
-(`tp1.json` in S1). Instructors open `var/state.json` and see **Auto capture**
-in S2 kinematic calibration. Demos require that save file on the same PC.
-The role applies to everyone using that server address, not to individual
-browser tabs. Keep the instructor server local. Named instances (`--instance`)
-and explicit Python save paths (`--data`) override the default workspace.
-
-Use `--mode s2` for the vision teaching tasks. Use `--backend mc_rtc` when the
-same web interface must drive the isolated mc_rtc QP simulation. The default
-kinematic backend uses bundled assets and does not require ROS 2.
-
-## Folder map
-
-- `app/`: Python server, simulator, repository, and mc_rtc gateway.
-- `assets/kinova_gen3/`: teaching model, STL meshes, and ChArUco images.
-- `frontend/`: browser interface and Code Lab.
-- `controller/`: simulation-only mc_rtc controller source and local build.
-- `config/`: simulation controller configuration.
-- `scripts/`: mc_rtc launcher and MuJoCo view utilities.
-- `docs/`: installation, architecture, classroom, and student guides.
-- `TP/`: task material and student submission staging area.
-- `tests/`: Python tests.
-
-## Useful commands
+Start the TP2 demo and open <http://127.0.0.1:8090/>:
 
 ```bash
-simulation/kinova_webapp/run.sh --backend kinematic --mode s1
-simulation/kinova_webapp/run.sh --backend kinematic --mode s2
-simulation/kinova_webapp/run.sh --backend mc_rtc --mode s2
+./.venv/bin/python app/server.py --mode s2 --role instructor
 ```
 
-For installation and classroom operation, read
-[`docs/INSTALLATION.md`](docs/INSTALLATION.md) and
-[`docs/CLASSROOM_GUIDE.md`](docs/CLASSROOM_GUIDE.md).
+Use `--mode s1` for TP1 or `--role student` for the student view at <http://127.0.0.1:8101/>.
 
-For the browser exercises, read [`docs/CODE_LAB.md`](docs/CODE_LAB.md).
-For the separate simulated ChArUco workflow, read
-[`docs/CALIBRATION_BROWSER.md`](docs/CALIBRATION_BROWSER.md).
+</details>
 
-The `controller/build/`, `controller/install/`, `var/instances/`, and
-`TP/submissions/` contents are local runtime data and are not part of the
-source distribution.
+[Installation](docs/INSTALLATION.md) · [Classroom guide](docs/CLASSROOM_GUIDE.md) · [Calibration](docs/CALIBRATION_BROWSER.md)
