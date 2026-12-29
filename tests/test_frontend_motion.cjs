@@ -441,6 +441,41 @@ test("calibration uses annotated RGB while the ordinary D435 feed remains raw", 
   assert.match(markup, /id="calibration-home-each" type="checkbox" role="switch" aria-labelledby="calibration-home-label" autocomplete="off">/);
 });
 
+test("only S2 kinematic instructors can start auto capture", async () => {
+  assert.match(markup, /id="capture-auto"[^>]*\bhidden\b[^>]*>/);
+  await runFrontend(`
+    (async () => {
+      for (const id of ["capture-auto", "calibration-home-each", "capture-progress", "capture-list",
+          "capture-review", "capture-matrix", "calibration-matrices", "stop-button", "cancel-motion-button",
+          "reset-button", "calibration-reset"]) {
+        fields["#" + id] = {dataset:{poses:""}, addEventListener(){}};
+      }
+      setupCaptureDemo();
+      const auto = $("#capture-auto");
+      const state = {route:{target:20}};
+      for (const [role, mode, backend] of [[undefined, "s2", "kinematic"], ["student", "s2", "kinematic"],
+          ["instructor", "s1", "kinematic"], ["instructor", "s2", "mc_rtc"]]) {
+        appState.mode = mode;
+        appState.robot = {role, backend, motion_active:false};
+        renderCaptureReview(state, []);
+        assert.equal(auto.hidden, true);
+        assert.equal(auto.disabled, true);
+        await auto.onclick();
+        assert.equal(captureDemo, null);
+      }
+      appState.mode = "s2";
+      appState.robot = {role:"instructor", backend:"kinematic", motion_active:false};
+      renderCaptureReview(state, []);
+      assert.equal(auto.hidden, false);
+      assert.equal(auto.disabled, false);
+      const samples = Array.from({length:20}, (_, index) => ({index}));
+      $("#capture-list").dataset.poses = samples.map(s => s.index).join(",");
+      renderCaptureReview(state, samples);
+      assert.equal(auto.disabled, true);
+    })()
+  `);
+});
+
 test("calibration keeps capture locked on invalid views and enables it for a valid observation", () => {
   assert.match(markup, /id="calibration-capture"[^>]*disabled>Capture observation<\/button>/);
   runFrontend(`
@@ -452,7 +487,7 @@ test("calibration keeps capture locked on invalid views and enables it for a val
     }
     const capture = $("#calibration-capture");
     capture.textContent = "Capture observation";
-    appState.robot = {backend:"kinematic", motion_active:false};
+    appState.robot = {role:"student", backend:"kinematic", motion_active:false};
     const state = appState.calibration = {
       status:"detection_failed",
       route:{total:28, target:20, minimum:15, skipped:[4,8], candidate:{number:16, label:"16_yaw-77"}},
@@ -463,6 +498,7 @@ test("calibration keeps capture locked on invalid views and enables it for a val
       state.samples = Array.from({length:n}, (_,index) => ({index}));
       $("#capture-list").dataset.poses = state.samples.map(s => s.index).join(",");
       renderCalibration();
+      assert.equal($("#capture-auto").hidden, true);
     };
     show(14);
     assert.equal($("#calibration-home-each").disabled, false);
@@ -501,9 +537,7 @@ test("calibration keeps capture locked on invalid views and enables it for a val
     assert.equal(capture.disabled, true);
     assert.equal($("#calibration-compute").disabled, false);
     assert.equal($("#calibration-next").hidden, false);
-    assert.equal($("#capture-auto").disabled, false);
     show(20);
-    assert.equal($("#capture-auto").disabled, true);
     assert.equal($("#calibration-next").disabled, true);
     assert.equal($("#calibration-skip").hidden, true);
   `);

@@ -102,7 +102,9 @@ except ImportError:
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = APP_ROOT / "frontend"
-DEFAULT_DATA = APP_ROOT / "var" / "state.json"
+INSTRUCTOR_DATA = APP_ROOT / "var" / "state.json"
+STUDENT_DATA = {"s1": APP_ROOT / "var" / "instances" / "tp1.json",
+                "s2": APP_ROOT / "var" / "instances" / "tp2.json"}
 BOARD_IMAGE = MODEL_ASSETS / "textures" / "charuco_7x5_35mm_26mm_dict5x5_1000_600dpi.png"
 LOGGER = logging.getLogger("kinova_webapp.server")
 
@@ -188,6 +190,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if method == "GET" and parts == ["state"]:
                 state = self.app.simulator.state()
                 state.setdefault("backend", getattr(self.app.simulator, "backend_name", "kinematic"))
+                state["role"] = self.app.role
                 state["sequence"] = self.app.sequence_status()
                 state["zone_revision"] = self.app.repository.zone_revision
                 return self._json(HTTPStatus.OK, state)
@@ -197,6 +200,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     {
                         "mode": state.get("mode", "s2"),
+                        "role": self.app.role,
                         "title": state.get("mode_title", ""),
                         "description": state.get("mode_description", ""),
                         "perception_enabled": bool(state.get("perception_enabled", True)),
@@ -644,9 +648,12 @@ class KinovaServer(ThreadingHTTPServer):
         repository: Repository,
         simulator: Any,
         submissions_dir: str | Path | None = None,
+        *,
+        role: str = "student",
     ):
         self.repository = repository
         self.simulator = simulator
+        self.role = role
         self.calibration_pin = os.environ.get("KINOVA_CALIBRATION_PIN", "0003")
         if not re.fullmatch(r"[0-9]{4}", self.calibration_pin):
             raise ValueError("KINOVA_CALIBRATION_PIN must contain four digits.")
@@ -896,15 +903,26 @@ class KinovaServer(ThreadingHTTPServer):
         self._sequence_total_steps = 0
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Kinova Gen3 simulation web app")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    parser.add_argument("--role", choices=("student", "instructor"), default="student",
+                        help="Student workspace (default) or instructor demos with S2 auto capture")
+    parser.add_argument("--port", type=int, help="Default: 8101 for students, 8090 for instructors")
+    parser.add_argument("--data", type=Path, help="Override the role's default workspace JSON file")
     parser.add_argument("--backend", choices=("kinematic", "mc_rtc"), default="kinematic")
     parser.add_argument("--mode", choices=("s1", "s2"), default="s2")
     parser.add_argument("--submissions", type=Path, default=APP_ROOT / "TP" / "submissions")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.port is None:
+        args.port = 8090 if args.role == "instructor" else 8101
+    if args.data is None:
+        args.data = INSTRUCTOR_DATA if args.role == "instructor" else STUDENT_DATA[args.mode]
+    return args
+
+
+def main() -> int:
+    args = parse_args()
     repository = Repository(args.data)
     try:
         simulator = (
@@ -913,12 +931,12 @@ def main() -> int:
             else Simulator(repository, mode=args.mode)
         )
     except McRtcBridgeError as exc:
-        parser.error(f"cannot start mc_rtc backend: {exc}")
+        raise SystemExit(f"cannot start mc_rtc backend: {exc}") from exc
     except RuntimeError as exc:
         if args.backend != "mc_rtc":
             raise
-        parser.error(f"cannot start mc_rtc ROS 2 node: {exc}")
-    server = KinovaServer((args.host, args.port), repository, simulator, args.submissions)
+        raise SystemExit(f"cannot start mc_rtc ROS 2 node: {exc}") from exc
+    server = KinovaServer((args.host, args.port), repository, simulator, args.submissions, role=args.role)
     stopping = threading.Event()
 
     def stop_server(*_: object) -> None:
@@ -928,6 +946,7 @@ def main() -> int:
 
     signal.signal(signal.SIGINT, stop_server)
     signal.signal(signal.SIGTERM, stop_server)
+    print(f"Role: {args.role} | Workspace: {args.data}")
     if args.host == "0.0.0.0":
         print(f"Listening on all interfaces (port {server.server_port})")
     else:

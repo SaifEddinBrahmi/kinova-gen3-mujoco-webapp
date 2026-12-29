@@ -7,10 +7,37 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from simulation.kinova_webapp.app.repository import HOME_ACTION_ID, Repository
-from simulation.kinova_webapp.app.server import ApiHandler, KinovaServer
+from simulation.kinova_webapp.app.server import APP_ROOT, ApiHandler, KinovaServer, parse_args
 
 
 class ServerHelpersTests(unittest.TestCase):
+    def test_role_defaults_keep_students_separate_from_instructor_demos(self):
+        student = parse_args([])
+        self.assertEqual((student.role, student.port), ("student", 8101))
+        self.assertEqual(student.data, APP_ROOT / "var" / "instances" / "tp2.json")
+        for mode, name in (("s1", "tp1.json"), ("s2", "tp2.json")):
+            student = parse_args(["--mode", mode, "--role", "student"])
+            instructor = parse_args(["--mode", mode, "--role", "instructor"])
+            self.assertEqual(student.data, APP_ROOT / "var" / "instances" / name)
+            self.assertEqual(instructor.data, APP_ROOT / "var" / "state.json")
+            self.assertEqual(instructor.port, 8090)
+        custom = parse_args(["--port", "8103", "--data", "student03.json"])
+        self.assertEqual((custom.role, custom.port, custom.data), ("student", 8103, Path("student03.json")))
+
+    def test_state_and_mode_report_the_server_role(self):
+        handler = object.__new__(ApiHandler)
+        handler._json = Mock()
+        sim = Mock()
+        sim.state.side_effect = lambda: {"mode": "s2", "backend": "kinematic"}
+        for role in ("student", "instructor"):
+            with patch("http.server.ThreadingHTTPServer.__init__", return_value=None):
+                handler.server = KinovaServer(("127.0.0.1", 0), Mock(), sim, role=role)
+            for path in ("/api/state", "/api/mode"):
+                handler._route("GET", path)
+                status, state = handler._json.call_args.args
+                self.assertEqual(status, HTTPStatus.OK)
+                self.assertEqual((state["mode"], state["role"]), ("s2", role))
+
     def test_instructor_notes_require_the_lab_pin_on_every_request(self):
         handler = object.__new__(ApiHandler)
         sim = Mock()

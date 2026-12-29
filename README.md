@@ -13,7 +13,23 @@ python -m pip install -r requirements.txt
 ./run.sh --mode s1
 ```
 
-Open `http://127.0.0.1:8090`.
+Open `http://127.0.0.1:8101` (student by default).
+
+## Student and instructor sessions
+
+Start either role, or use two terminals to open both on the same PC:
+
+| S2 session | Linux | Windows (PowerShell) | Local address |
+|---|---|---|---|
+| Student | `./run.sh --mode s2 --role student` | `.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role student` | <http://127.0.0.1:8101/> |
+| Instructor | `./run.sh --mode s2 --role instructor` | `.\.venv\Scripts\python.exe .\app\server.py --mode s2 --role instructor` | <http://127.0.0.1:8090/> |
+
+Students start with **Home** and keep their work in `var/instances/tp2.json`
+(`tp1.json` in S1). Instructors open `var/state.json` and see **Auto capture**
+in S2 kinematic calibration. Demos require that save file on the same PC.
+The role applies to everyone using that server address, not to individual
+browser tabs. Keep the instructor server local. Named instances (`--instance`)
+and explicit Python save paths (`--data`) override the default workspace.
 
 Use `--mode s2` for the vision teaching tasks. Use `--backend mc_rtc` when the
 same web interface must drive the isolated mc_rtc QP simulation. The default

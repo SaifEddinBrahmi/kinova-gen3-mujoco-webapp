@@ -197,16 +197,20 @@ function setupReferenceCalibration() {
   };
 }
 
+function canAutoCapture() {
+  return appState.robot.role === "instructor" && appState.mode === "s2" && appState.robot.backend === "kinematic";
+}
+
 function renderCaptureReview(state, samples) {
   const progress = $("#capture-progress");
   progress.max = state.route?.target || 20;
   progress.value = samples.length;
   const auto = $("#capture-auto");
-  auto.hidden = appState.robot.backend !== "kinematic";
+  auto.hidden = !canAutoCapture();
   auto.textContent = captureDemo ? "Stop auto capture" : "Auto capture";
   const homePending = ["returning", "blocked", "interrupted"].includes(state.home);
   const unavailable = !state.route?.target || homePending || samples.length >= progress.max;
-  auto.disabled = !captureDemo && (unavailable || state.route?.exhausted || motionIsRunning() || appState.robot.motion_active);
+  auto.disabled = auto.hidden || (!captureDemo && (unavailable || state.route?.exhausted || motionIsRunning() || appState.robot.motion_active));
   const option = $("#calibration-home-each");
   option.disabled = unavailable || !!captureDemo;
   const review = $("#capture-list");
@@ -262,7 +266,7 @@ function setupCaptureDemo() {
       await api("/api/cancel", {method:"POST"}).catch(error => toast(error.message, "error"));
       return;
     }
-    if (appState.robot.backend !== "kinematic" || motionIsRunning()) return;
+    if (!canAutoCapture() || motionIsRunning()) return;
     showCalibrationCamera();
     captureDemo = new AbortController();
     const {signal} = captureDemo;
